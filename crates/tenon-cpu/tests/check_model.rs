@@ -4,7 +4,8 @@
 use std::fs;
 use tenon_atlas::builder::{BuildConfig, build_atlas};
 use tenon_atlas::Atlas;
-use tenon_core::{SurfaceQuery, filter_candidates};
+use tenon_core::{Anchor, ComputeBackend, SurfaceMatch, SurfaceQuery, filter_candidates};
+use tenon_cpu::CpuBackend;
 use tenon_cpu::verify::check_model;
 use tenon_ldraw::{LDrawLibrary, PlacedPart};
 
@@ -80,5 +81,48 @@ fn test_overlaps_renamed_parts_and_missing_parts() {
     let q = SurfaceQuery { min_extent: 0.0, min_coarse_good: 0.0, ..Default::default() };
     let ids: Vec<&str> = filter_candidates(&atlas, &q).iter().map(|&i| atlas.part_id(i as usize)).collect();
     assert_eq!(ids, ["9000", "9001", "9003", "9004"]);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn test_search_keeps_clear_of_obstacles() {
+    let dir = std::env::temp_dir().join(format!("tenon-obstacles-{}", std::process::id()));
+    fs::create_dir_all(dir.join("parts")).unwrap();
+    // A 60 x 60 x 40 block, open to nothing
+    let text = format!("0 Block\n{}{}", walls(30.0), frame(30.0, 0.0, 0.0) + &frame(30.0, 0.0, 40.0));
+    fs::write(dir.join("parts/9000.dat"), text).unwrap();
+    let path = dir.join("test.atlas");
+    build_atlas(&LDrawLibrary::open(&[&dir]).unwrap(), None, &path, &BuildConfig::default()).unwrap();
+    let atlas = Atlas::open(&path).unwrap();
+
+    // Target: a flat 60 x 60 face looking up (-Y), which the top of the block fits exactly
+    let points: Vec<[f32; 3]> =
+        (0..441).map(|i| [(i % 21) as f32 * 3.0 - 30.0, 0.0, (i / 21) as f32 * 3.0 - 30.0]).collect();
+    let backend = CpuBackend::new();
+    let surface = backend.prepare_surface(&points, &vec![[0.0, -1.0, 0.0]; 441], 4.0, 48.0).unwrap();
+    let search = |obstacle_x: f32, max_shift: f32| {
+        let query = SurfaceQuery {
+            anchors: vec![Anchor::from_normal([0.0; 3], [0.0, -1.0, 0.0]).unwrap()],
+            obstacles: vec![at("9000", obstacle_x), at("777", 0.0)],
+            max_shift,
+            ..Default::default()
+        };
+        backend.search_surface(&atlas, surface.as_ref(), &query).unwrap()
+    };
+    let overlaps = |m: &SurfaceMatch, x: f32| {
+        let hit = PlacedPart { part_id: m.part_id.clone(), color: 0, rot: m.rot, pos: m.pos };
+        check_model(&atlas, &[hit, at("9000", x)], 0.35).collision_count
+    };
+
+    let free = search(500.0, 15.0);
+    assert_eq!(free.missing_obstacles, ["777"]);
+    // 12 LDU inside the best pose: moved clear, for a lower score; or left out if it may not move
+    let moved = search(48.0, 15.0);
+    assert_eq!((overlaps(&free.matches[0], 48.0), overlaps(&moved.matches[0], 48.0)), (1, 0));
+    assert!(moved.matches[0].score > 0.7 * free.matches[0].score);
+    assert!(moved.matches[0].score < free.matches[0].score);
+    assert!(search(48.0, 0.0).matches.iter().all(|m| overlaps(m, 48.0) == 0));
+    // In the way everywhere
+    assert!(search(0.0, 15.0).matches.is_empty());
     fs::remove_dir_all(&dir).unwrap();
 }

@@ -6,6 +6,7 @@ pub mod verify;
 
 use anyhow::Result;
 use tenon_atlas::{Atlas, SkinPoint};
+pub use tenon_core::score_points_full;
 use tenon_core::{
     CoarsePoseTask, ComputeBackend, PreparedSurface, RefineResult, RefineTask, SurfaceGrid,
     rodrigues, solve_spd,
@@ -129,42 +130,6 @@ pub fn count_coarse_good(
         }
     }
     count
-}
-
-/// Exact integer-count surface-fit scoring: returns `(score, good, out)`.
-#[inline]
-pub fn score_points_full(
-    grid: &SurfaceGrid,
-    pts: &[SkinPoint],
-    pt_area: f32,
-    r: Mat3,
-    t: Vec3,
-    tol: f32,
-    off: f32,
-    out_penalty: f32,
-) -> (f32, f32, f32) {
-    let off2 = off * off;
-    let out_off2 = 1600.0f32; // 40^2
-    let mut n_good = 0u32;
-    let mut n_out = 0u32;
-
-    for sp in pts {
-        let q = r * Vec3::from_array(sp.pos) + t;
-        let (h, m2, n_s) = grid.sd(q);
-        let n_p = r * sp.normal();
-        let c = n_s.dot(n_p).abs();
-        let on = m2 < off2;
-        if on && h.abs() < tol && c > 0.93 {
-            n_good += 1;
-        }
-        if (on || m2 < out_off2) && h > tol && c > 0.5 {
-            n_out += 1;
-        }
-    }
-    let half_w = 0.5 * pt_area;
-    let good = (n_good as f32) * half_w;
-    let out = (n_out as f32) * half_w;
-    (good - out_penalty * out, good, out)
 }
 
 fn refine_one_task(

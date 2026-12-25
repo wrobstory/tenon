@@ -45,6 +45,8 @@ Supports `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools
 }
 ```
 
+Optional in `query`: `obstacles` (placed parts, `[{"part_id", "rot", "pos"}]`), `max_overlap` (accepted overlap depth, default 0) and `max_shift` (how far a hit may move to get clear, default 15). The overlap test is the one `check_model` uses.
+
 ### Example `optimize_assembly` Arguments
 
 ```json
@@ -112,6 +114,11 @@ with Engine("parts.atlas", backend="auto", threads=4) as eng:
         )
         for m in hits["report"]["matches"]:  # best first
             print(m["part_id"], m["score"], m["rot"], m["pos"])
+
+        # Keep clear of parts that are already placed: hits move up to max_shift or drop out
+        white = [{"part_id": "5274", "rot": [[1, 0, 0], [0, 1, 0], [0, 0, 1]], "pos": [0, -540, -440]}]
+        hits = surf.search(anchors, obstacles=white, max_overlap=1.0, max_shift=15.0)
+        hits["report"]["missing_obstacles"]  # not in the atlas, so nothing was kept clear of them
 
     # 2. 2D silhouette search
     outlines = eng.search_outline([[0, 0], [100, 0], [100, 40], [20, 40]], top=10)

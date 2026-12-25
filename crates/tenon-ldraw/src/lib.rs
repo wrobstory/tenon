@@ -77,6 +77,7 @@ pub struct PartGeometry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlacedPart {
     pub part_id: String,
+    #[serde(default)]
     pub color: i32,
     /// Row-major 3x3 rotation matrix.
     pub rot: [[f32; 3]; 3],

@@ -610,6 +610,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "tenon-atlas",
+ "tenon-ldraw",
 ]
 
 [[package]]

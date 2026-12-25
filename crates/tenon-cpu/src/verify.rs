@@ -5,6 +5,7 @@
 //! directional one-to-one connector mating (e.g. `Stud` -Y mates with `AntiStud` +Y on the stud grid).
 
 use tenon_atlas::{Atlas, SolidBox};
+use tenon_core::overlap::PlacedSolid;
 use tenon_core::row_major_to_mat3;
 use tenon_ldraw::{ConnectorKind, PlacedPart};
 use glam::{Mat3, Vec3};
@@ -52,92 +53,13 @@ pub struct ModelCheckReport {
     pub joints: Vec<(usize, usize)>,
 }
 
-#[derive(Clone, Copy)]
-struct WorldObb {
-    center: Vec3,
-    axes: [Vec3; 3],
-    half: Vec3,
-    aabb_min: Vec3,
-    aabb_max: Vec3,
-}
-
-impl WorldObb {
-    fn from_local(min: Vec3, max: Vec3, rot: Mat3, pos: Vec3, shrink: f32) -> Option<Self> {
-        let orig_half = 0.5 * (max - min);
-        if !orig_half.is_finite() || orig_half.max_element() <= 0.05 {
-            return None;
-        }
-        // Preserve thin parts by clamping shrunk half-extent to at least 0.05 LDU
-        let half = (orig_half - Vec3::splat(shrink)).max(Vec3::splat(0.05).min(orig_half));
-        let local_c = 0.5 * (min + max);
-        let center = rot * local_c + pos;
-        let axes = [rot.x_axis, rot.y_axis, rot.z_axis];
-        let ext = Vec3::new(
-            axes[0].x.abs() * half.x + axes[1].x.abs() * half.y + axes[2].x.abs() * half.z,
-            axes[0].y.abs() * half.x + axes[1].y.abs() * half.y + axes[2].y.abs() * half.z,
-            axes[0].z.abs() * half.x + axes[1].z.abs() * half.y + axes[2].z.abs() * half.z,
-        );
-        Some(Self {
-            center,
-            axes,
-            half,
-            aabb_min: center - ext,
-            aabb_max: center + ext,
-        })
-    }
-}
-
-/// A placed part with its solid boxes, still in part coordinates.
+/// A placed part with its solid boxes, in world space for overlaps and in part coordinates for studs.
 struct PlacedBoxes<'a> {
     index: usize,
-    min: Vec3,
-    max: Vec3,
+    solid: PlacedSolid,
     rot: Mat3,
     pos: Vec3,
     boxes: &'a [SolidBox],
-}
-
-/// Deepest overlap of the two parts' solid boxes after shrinking each by `shrink`, if any.
-fn overlap_depth(a: &PlacedBoxes, b: &PlacedBoxes, shrink: f32) -> Option<f32> {
-    let (lo, hi) = (a.min.max(b.min), a.max.min(b.max));
-    let in_reach = |p: &PlacedBoxes| -> Vec<WorldObb> {
-        p.boxes
-            .iter()
-            .filter_map(|x| {
-                WorldObb::from_local(x.min(), x.max(), p.rot, p.pos, shrink)
-            })
-            .filter(|o| aabb_overlap(o.aabb_min, o.aabb_max, lo, hi))
-            .collect()
-    };
-    let obbs_a = in_reach(a);
-    if obbs_a.is_empty() {
-        return None;
-    }
-    let mut obbs_b = in_reach(b);
-    obbs_b.sort_unstable_by(|p, q| p.aabb_min.x.total_cmp(&q.aabb_min.x));
-    let widest = obbs_b.iter().map(|o| o.aabb_max.x - o.aabb_min.x).fold(0.0, f32::max);
-    // Relative rotation R = A^T * B, once per part pair
-    let rel_r = a.rot.transpose() * b.rot;
-    let abs_r = Mat3::from_cols(
-        rel_r.x_axis.abs() + Vec3::splat(1e-5),
-        rel_r.y_axis.abs() + Vec3::splat(1e-5),
-        rel_r.z_axis.abs() + Vec3::splat(1e-5),
-    );
-    let mut depth = 0.0f32;
-    for oa in &obbs_a {
-        let first = obbs_b.partition_point(|o| o.aabb_min.x < oa.aabb_min.x - widest);
-        for ob in &obbs_b[first..] {
-            if ob.aabb_min.x > oa.aabb_max.x {
-                break;
-            }
-            if aabb_overlap(oa.aabb_min, oa.aabb_max, ob.aabb_min, ob.aabb_max) {
-                if let Some(d) = obb_sat_fast(oa, ob, rel_r, abs_r) {
-                    depth = depth.max(d);
-                }
-            }
-        }
-    }
-    (depth > 0.0).then_some(depth)
 }
 
 struct InternalConnector {
@@ -167,16 +89,10 @@ pub fn check_model(atlas: &Atlas, model: &[PlacedPart], tolerance_ldu: f32) -> M
         };
 
         let boxes = atlas.part_boxes(aidx);
-        let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-        for b in boxes {
-            lo = lo.min(b.min());
-            hi = hi.max(b.max());
-        }
-        if let Some(o) = WorldObb::from_local(lo, hi, rot, pos, tolerance_ldu) {
+        if let Some(solid) = PlacedSolid::new(boxes, rot, pos, tolerance_ldu) {
             placed_boxes.push(PlacedBoxes {
                 index: pi,
-                min: o.aabb_min,
-                max: o.aabb_max,
+                solid,
                 rot,
                 pos,
                 boxes,
@@ -201,14 +117,14 @@ pub fn check_model(atlas: &Atlas, model: &[PlacedPart], tolerance_ldu: f32) -> M
     }
 
     // Sweep-and-prune along X, then look closely only where two parts' bounding boxes meet
-    placed_boxes.sort_unstable_by(|a, b| a.min.x.total_cmp(&b.min.x));
+    placed_boxes.sort_unstable_by(|a, b| a.solid.min.x.total_cmp(&b.solid.min.x));
     let mut near: Vec<(usize, usize)> = Vec::new();
     for (i, a) in placed_boxes.iter().enumerate() {
         for (j, b) in placed_boxes.iter().enumerate().skip(i + 1) {
-            if b.min.x > a.max.x {
+            if b.solid.min.x > a.solid.max.x {
                 break;
             }
-            if aabb_overlap(a.min, a.max, b.min, b.max) {
+            if a.solid.may_touch(&b.solid, 0.0) {
                 near.push((i, j));
             }
         }
@@ -220,8 +136,8 @@ pub fn check_model(atlas: &Atlas, model: &[PlacedPart], tolerance_ldu: f32) -> M
             if a.index > b.index {
                 std::mem::swap(&mut a, &mut b);
             }
-            let depth = overlap_depth(a, b, tolerance_ldu)?;
-            Some(CollisionPair {
+            let depth = a.solid.overlap(Vec3::ZERO, &b.solid, f32::INFINITY);
+            (depth > 0.0).then(|| CollisionPair {
                 idx_a: a.index,
                 part_a: model[a.index].part_id.clone(),
                 idx_b: b.index,
@@ -422,85 +338,4 @@ fn stud_under_part(stud: &InternalConnector, part: &PlacedBoxes) -> bool {
             let (dx, dz) = (p.x.clamp(lo.x, hi.x) - p.x, p.z.clamp(lo.z, hi.z) - p.z);
             hi.y > p.y - 3.0 && dx * dx + dz * dz < 7.0 * 7.0
         })
-}
-
-#[inline]
-fn aabb_overlap(min_a: Vec3, max_a: Vec3, min_b: Vec3, max_b: Vec3) -> bool {
-    min_a.x <= max_b.x
-        && max_a.x >= min_b.x
-        && min_a.y <= max_b.y
-        && max_a.y >= min_b.y
-        && min_a.z <= max_b.z
-        && max_a.z >= min_b.z
-}
-
-/// Relative-frame Gottschalk 15-axis OBB SAT using precomputed `rel_r = A^T * B` and `abs_r`.
-fn obb_sat_fast(a: &WorldObb, b: &WorldObb, r: Mat3, ar: Mat3) -> Option<f32> {
-    let diff = b.center - a.center;
-    let t = Vec3::new(
-        diff.dot(a.axes[0]),
-        diff.dot(a.axes[1]),
-        diff.dot(a.axes[2]),
-    );
-    let ea = a.half;
-    let eb = b.half;
-    let mut min_pen = f32::INFINITY;
-
-    // 3 axes of A
-    for i in 0..3 {
-        let ra = ea[i];
-        let rb = eb.x * ar.x_axis[i] + eb.y * ar.y_axis[i] + eb.z * ar.z_axis[i];
-        let pen = ra + rb - t[i].abs();
-        if pen <= 0.0 {
-            return None;
-        }
-        min_pen = min_pen.min(pen);
-    }
-
-    // 3 axes of B
-    for j in 0..3 {
-        let col = r.col(j);
-        let acol = ar.col(j);
-        let ra = ea.x * acol.x + ea.y * acol.y + ea.z * acol.z;
-        let rb = eb[j];
-        let pen = ra + rb - t.dot(col).abs();
-        if pen <= 0.0 {
-            return None;
-        }
-        min_pen = min_pen.min(pen);
-    }
-
-    // 9 cross-product axes A_i x B_j
-    let r_rows = [
-        [r.x_axis.x, r.y_axis.x, r.z_axis.x],
-        [r.x_axis.y, r.y_axis.y, r.z_axis.y],
-        [r.x_axis.z, r.y_axis.z, r.z_axis.z],
-    ];
-    let ar_rows = [
-        [ar.x_axis.x, ar.y_axis.x, ar.z_axis.x],
-        [ar.x_axis.y, ar.y_axis.y, ar.z_axis.y],
-        [ar.x_axis.z, ar.y_axis.z, ar.z_axis.z],
-    ];
-
-    for i in 0..3 {
-        let i1 = (i + 1) % 3;
-        let i2 = (i + 2) % 3;
-        for j in 0..3 {
-            let j1 = (j + 1) % 3;
-            let j2 = (j + 2) % 3;
-            let ra = ea[i1] * ar_rows[i2][j] + ea[i2] * ar_rows[i1][j];
-            let rb = eb[j1] * ar_rows[i][j2] + eb[j2] * ar_rows[i][j1];
-            let proj = (t[i2] * r_rows[i1][j] - t[i1] * r_rows[i2][j]).abs();
-            let raw_pen = ra + rb - proj;
-            if raw_pen <= 0.0 {
-                return None;
-            }
-            let axis_len2 = r_rows[i1][j] * r_rows[i1][j] + r_rows[i2][j] * r_rows[i2][j];
-            if axis_len2 > 1e-6 {
-                min_pen = min_pen.min(raw_pen * axis_len2.sqrt().recip());
-            }
-        }
-    }
-
-    Some(min_pen)
 }

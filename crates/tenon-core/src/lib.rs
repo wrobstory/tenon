@@ -2,8 +2,12 @@
 //! `SurfaceGrid` with compact 16B sites, exact `round_ties_even` CPU/Metal parity,
 //! and shared task/result structs.
 
+pub mod overlap;
+
 use anyhow::{Result, bail};
-use tenon_atlas::{Atlas, PartRecord, decode_oct_normal, encode_oct_normal};
+use overlap::{DEFAULT_TOLERANCE_LDU, ObstacleGrid, PlacedSolid};
+use tenon_atlas::{Atlas, PartRecord, SkinPoint, decode_oct_normal, encode_oct_normal};
+use tenon_ldraw::PlacedPart;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Vec3};
 use rayon::prelude::*;
@@ -246,6 +250,13 @@ pub struct SurfaceQuery {
     pub part_ids: Vec<String>,
     /// Case-sensitive substring exclusions on part description.
     pub exclude_desc_terms: Vec<String>,
+    /// Parts already in the model. Hits that overlap them (as `check_model` sees it) are moved to the
+    /// best-scoring clear spot nearby, or dropped.
+    pub obstacles: Vec<PlacedPart>,
+    /// Overlap with an obstacle that is still accepted, in LDU.
+    pub max_overlap: f32,
+    /// How far a hit may be moved to get clear of the obstacles, in LDU. 0 only drops hits.
+    pub max_shift: f32,
 }
 
 impl Default for SurfaceQuery {
@@ -296,6 +307,9 @@ impl Default for SurfaceQuery {
             .into_iter()
             .map(String::from)
             .collect(),
+            obstacles: Vec::new(),
+            max_overlap: 0.0,
+            max_shift: 15.0,
         }
     }
 }
@@ -316,6 +330,14 @@ impl SurfaceQuery {
         }
         if !self.tol.is_finite() || self.tol <= 0.0 || !self.off.is_finite() || self.off <= 0.0 {
             bail!("tol and off must be positive finite values");
+        }
+        if !(0.0..=1000.0).contains(&self.max_overlap) || !(0.0..=1000.0).contains(&self.max_shift) {
+            bail!("max_overlap and max_shift must be between 0 and 1000 LDU");
+        }
+        for o in &self.obstacles {
+            if !o.pos.iter().chain(o.rot.iter().flatten()).all(|v| v.is_finite()) {
+                bail!("obstacle {} has a non-finite pose", o.part_id);
+            }
         }
         Ok(())
     }
@@ -445,6 +467,9 @@ pub struct SearchReport {
     pub refine_ms: f64,
     pub total_ms: f64,
     pub colors_evaluated: bool,
+    /// Obstacles that are not in the atlas, so nothing was kept clear of them.
+    #[serde(default)]
+    pub missing_obstacles: Vec<String>,
     pub matches: Vec<SurfaceMatch>,
 }
 
@@ -720,6 +745,42 @@ impl SurfaceGrid {
     }
 }
 
+/// Exact integer-count surface-fit scoring: returns `(score, good, out)`.
+#[inline]
+pub fn score_points_full(
+    grid: &SurfaceGrid,
+    pts: &[SkinPoint],
+    pt_area: f32,
+    r: Mat3,
+    t: Vec3,
+    tol: f32,
+    off: f32,
+    out_penalty: f32,
+) -> (f32, f32, f32) {
+    let off2 = off * off;
+    let out_off2 = 1600.0f32; // 40^2
+    let mut n_good = 0u32;
+    let mut n_out = 0u32;
+
+    for sp in pts {
+        let q = r * Vec3::from_array(sp.pos) + t;
+        let (h, m2, n_s) = grid.sd(q);
+        let n_p = r * sp.normal();
+        let c = n_s.dot(n_p).abs();
+        let on = m2 < off2;
+        if on && h.abs() < tol && c > 0.93 {
+            n_good += 1;
+        }
+        if (on || m2 < out_off2) && h > tol && c > 0.5 {
+            n_out += 1;
+        }
+    }
+    let half_w = 0.5 * pt_area;
+    let good = (n_good as f32) * half_w;
+    let out = (n_out as f32) * half_w;
+    (good - out_penalty * out, good, out)
+}
+
 fn edt_1d_scratch(
     src_d: &[f32],
     src_i: &[u32],
@@ -932,6 +993,135 @@ pub fn collapse_refine_results(
     matches
 }
 
+/// Keep the best pose of each part that is clear of the obstacles, moving poses where that helps.
+///
+/// Works down the poses from the best score, because a pose that has to move rarely gains from it, and
+/// stops once the poses left cannot reach the top `query.top` parts.
+fn clear_of_obstacles(
+    atlas: &Atlas,
+    surface: &SurfaceGrid,
+    obstacles: &[PlacedSolid],
+    results: &[RefineResult],
+    query: &SurfaceQuery,
+) -> Vec<RefineResult> {
+    const CHUNK: usize = 1024;
+    let min = Vec3::from_array(surface.origin);
+    let size = Vec3::from_array(surface.dims.map(|n| n as f32)) * surface.cell;
+    let inside = ObstacleGrid::new(obstacles, min, min + size, query.max_overlap);
+
+    let mut order: Vec<&RefineResult> =
+        results.iter().filter(|r| r.scores[3] >= 0.5 && r.scores[0] > 0.0).collect();
+    order.sort_by(|a, b| b.scores[0].total_cmp(&a.scores[0]));
+    // Many starts end in the same pose
+    let mut seen: FxHashSet<(u32, [i32; 12])> = Default::default();
+    order.retain(|r| {
+        let [a, b, c] = [r.r0, r.r1, r.r2].map(|v| [v[0], v[1], v[2]].map(|x| (x * 32.0).round() as i32));
+        let t = [r.t_part[0], r.t_part[1], r.t_part[2]].map(|x| x.round() as i32);
+        let pose = std::array::from_fn(|i| [a, b, c, t][i / 3][i % 3]);
+        seen.insert((r.t_part[3].to_bits(), pose))
+    });
+
+    let mut best: rustc_hash::FxHashMap<u32, RefineResult> = Default::default();
+    for chunk in order.chunks(CHUNK) {
+        // What a pose has to beat to get into the top
+        let mut scores: Vec<f32> = best.values().map(|b| b.scores[0]).collect();
+        scores.sort_unstable_by(|a, b| b.total_cmp(a));
+        let bar = query.top.checked_sub(1).and_then(|n| scores.get(n)).map_or(0.0, |s| *s);
+        if bar >= chunk[0].scores[0] {
+            break;
+        }
+        let mut by_part: rustc_hash::FxHashMap<u32, Vec<&RefineResult>> = Default::default();
+        for &r in chunk {
+            by_part.entry(r.t_part[3].to_bits()).or_default().push(r);
+        }
+        let found: Vec<(u32, RefineResult)> = by_part
+            .par_iter()
+            .filter_map(|(part, poses)| {
+                let mut b = best.get(part).copied();
+                for r in poses {
+                    let floor = b.map_or(bar, |b| b.scores[0].max(bar));
+                    if r.scores[0] <= floor {
+                        break;
+                    }
+                    b = clear_pose(atlas, surface, obstacles, &inside, r, floor, query).or(b);
+                }
+                b.map(|b| (*part, b))
+            })
+            .collect();
+        best.extend(found);
+    }
+    best.into_values().collect()
+}
+
+/// The pose itself if it is clear, else the best-scoring one among the nearest clear spots along the 26
+/// directions to the faces, edges and corners of a cube (the 8 in the mirror plane if symmetric).
+/// `None` if nothing clear scores above `floor`.
+fn clear_pose(
+    atlas: &Atlas,
+    surface: &SurfaceGrid,
+    obstacles: &[PlacedSolid],
+    inside: &ObstacleGrid,
+    res: &RefineResult,
+    floor: f32,
+    query: &SurfaceQuery,
+) -> Option<RefineResult> {
+    const STEP: f32 = 3.0;
+    let part_idx = res.t_part[3].to_bits() as usize;
+    let rot = row_major_to_mat3([res.r0, res.r1, res.r2].map(|v| [v[0], v[1], v[2]]));
+    let pos = Vec3::new(res.t_part[0], res.t_part[1], res.t_part[2]);
+    let skin = atlas.part_fine(part_idx);
+    let world: Vec<Vec3> = skin.iter().map(|p| rot * Vec3::from_array(p.pos) + pos).collect();
+    let looks_clear = |by: Vec3| !world.iter().any(|&p| inside.contains(p + by));
+
+    // The boxes have the last word, but are slow: only made for poses whose skin is clear
+    let boxes = std::cell::OnceCell::new();
+    let is_clear = |by: Vec3| {
+        let (solid, near) = boxes.get_or_init(|| {
+            let solid =
+                PlacedSolid::new(atlas.part_boxes(part_idx), rot, pos, DEFAULT_TOLERANCE_LDU);
+            let near: Vec<&PlacedSolid> = match &solid {
+                Some(s) => obstacles.iter().filter(|o| s.may_touch(o, query.max_shift)).collect(),
+                None => Vec::new(),
+            };
+            (solid, near)
+        });
+        solid.as_ref().is_none_or(|s| {
+            near.iter().all(|o| s.overlap(by, o, query.max_overlap) <= query.max_overlap)
+        })
+    };
+    if looks_clear(Vec3::ZERO) && is_clear(Vec3::ZERO) {
+        return Some(*res);
+    }
+
+    let area = atlas.parts()[part_idx].fine_point_area();
+    let steps = (query.max_shift / STEP).ceil() as usize;
+    let shift = |dir: Vec3, k: usize| dir * (k as f32 * STEP).min(query.max_shift);
+    // Next spot along `dir` from step `k` on whose skin is clear and that scores above `floor`
+    let next_spot = |dir: Vec3, k: usize| {
+        let k = (k..=steps).find(|&k| looks_clear(shift(dir, k)))?;
+        let t = pos + shift(dir, k);
+        let (score, good, out) = score_points_full(
+            surface, skin, area, rot, t, query.tol, query.off, query.out_penalty,
+        );
+        (score > floor).then_some(([score, good, out, 1.0], dir, k))
+    };
+    let mut spots: Vec<([f32; 4], Vec3, usize)> = (0..27)
+        .map(|d| Vec3::new((d / 9) as f32, (d / 3 % 3) as f32, (d % 3) as f32) - Vec3::ONE)
+        .filter(|d| *d != Vec3::ZERO && !(query.symmetric && d.x != 0.0))
+        .filter_map(|d| next_spot(d.normalize(), 1))
+        .collect();
+    while let Some(i) = (0..spots.len()).reduce(|a, b| if spots[b].0[0] > spots[a].0[0] { b } else { a }) {
+        let (scores, dir, k) = spots.swap_remove(i);
+        let by = shift(dir, k);
+        if is_clear(by) {
+            let t = pos + by;
+            return Some(RefineResult { scores, t_part: [t.x, t.y, t.z, res.t_part[3]], ..*res });
+        }
+        spots.extend(next_spot(dir, k + 1));
+    }
+    None
+}
+
 /// Rodrigues rotation matrix from an axis-angle vector `w`.
 #[inline]
 pub fn rodrigues(w: Vec3) -> Mat3 {
@@ -1079,6 +1269,21 @@ pub trait ComputeBackend: Send + Sync {
         let t_total = std::time::Instant::now();
         query.validate()?;
         let candidates = filter_candidates(atlas, query);
+        let mut missing_obstacles = Vec::new();
+        let mut obstacles = Vec::with_capacity(query.obstacles.len());
+        for o in &query.obstacles {
+            match atlas.part_index(&o.part_id) {
+                Some(i) => obstacles.extend(PlacedSolid::new(
+                    atlas.part_boxes(i),
+                    row_major_to_mat3(o.rot),
+                    Vec3::from_array(o.pos),
+                    DEFAULT_TOLERANCE_LDU,
+                )),
+                None => missing_obstacles.push(o.part_id.clone()),
+            }
+        }
+        missing_obstacles.sort_unstable();
+        missing_obstacles.dedup();
 
         let t_coarse = std::time::Instant::now();
         let (coarse_tasks, part_ranges) = build_coarse_tasks(atlas, &candidates, query);
@@ -1094,7 +1299,10 @@ pub trait ComputeBackend: Send + Sync {
         let t_refine = std::time::Instant::now();
         let refined_poses = refine_tasks.len();
         let matches = if refined_poses > 0 {
-            let results = self.refine_batch(atlas, surface, &refine_tasks, query.symmetric)?;
+            let mut results = self.refine_batch(atlas, surface, &refine_tasks, query.symmetric)?;
+            if !obstacles.is_empty() {
+                results = clear_of_obstacles(atlas, surface.grid(), &obstacles, &results, query);
+            }
             collapse_refine_results(atlas, &results, query.top)
         } else {
             Vec::new()
@@ -1110,6 +1318,7 @@ pub trait ComputeBackend: Send + Sync {
             refine_ms,
             total_ms: t_total.elapsed().as_secs_f64() * 1000.0,
             colors_evaluated: query.colors.is_empty() || atlas.has_colors(),
+            missing_obstacles,
             matches,
         })
     }
