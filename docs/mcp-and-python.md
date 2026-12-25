@@ -110,12 +110,18 @@ with Engine("parts.atlas", backend="auto", threads=4) as eng:
             max_extent=300.0,
             top=15,
         )
+        for m in hits["report"]["matches"]:  # best first
+            print(m["part_id"], m["score"], m["rot"], m["pos"])
 
     # 2. 2D silhouette search
     outlines = eng.search_outline([[0, 0], [100, 0], [100, 40], [20, 40]], top=10)
 
     # 3. Static collision & connector check
     report = eng.check_model("assembly.ldr", tolerance_ldu=0.35)
+    report["collisions"]     # idx_a, idx_b (line order in the file), min_overlap_ldu
+    report["joints"]         # [a, b] pairs held by a stud, pin or axle (not clips, balls, hinges)
+    report["open_sockets"]   # connectors nothing is attached to: kind, pos, axis, half_len
+    report["missing_parts"]  # not in the atlas, so not checked
 
     # 4. Multi-part Laminate @grad pose optimization
     opt = eng.optimize_assembly(problem_dict)

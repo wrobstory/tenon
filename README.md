@@ -2,7 +2,7 @@
 
 **Ultra-fast, cross-platform LEGO geometry, part-search, verification, and differentiable multi-part pose-optimization engine** built in Rust with pluggable GPU/CPU compute backends.
 
-Tenon replaces minutes-long brute-force Python/SciPy part-search and collision scripts with **sub-10 ms** native Apple Metal GPU search, **2 ms** static collision & clean-room connector checks, **8 ms** 2D silhouette matching, and **compiler-verified `@grad` reverse-mode AD** multi-part assembly optimization via [Laminate](https://github.com/electricshipwrights/laminate).
+Tenon replaces minutes-long brute-force Python/SciPy part-search and collision scripts with **under 100 ms** native Apple Metal GPU search, **~0.1 s** collision & connector checks of an 1,800-part model, **8 ms** 2D silhouette matching, and **compiler-verified `@grad` reverse-mode AD** multi-part assembly optimization via [Laminate](https://github.com/electricshipwrights/laminate).
 
 ---
 
@@ -48,17 +48,17 @@ flowchart LR
 
 ## Apple M5 Benchmarks
 
-Measured on Apple M5 (4 Performance + 6 Efficiency cores, 24 GB unified memory) against a 2,647-part official LDraw structural catalog (`bench/parts.atlas`, 20.24 MB) and parametric NSR500V motorcycle fairing surfaces (`bench/gen_nsr_surfaces.py`):
+Measured on Apple M5 (4 Performance + 6 Efficiency cores, 24 GB unified memory) against a 4,315-part catalog (official and unofficial LDraw libraries, `bench/parts.atlas`, 128 MB) and parametric NSR500V motorcycle fairing surfaces (`bench/gen_nsr_surfaces.py`). Use Metal for searches: 1024 points per part and 12 refinement steps find better fits, and cost the CPU backends 2–5 s.
 
 | Workload | Legacy Python | Tenon CPU (4t) | **Tenon Metal (M5)** | Tenon Laminate (C99) | Top-25 Parity |
 |---|---:|---:|---:|---:|---|
-| `cheek` (4,800 pts, 58.5k poses, 13.3k refined) | >170,000 ms | 216.40 ms | **7.14 ms** (30.3× vs CPU) | 241.39 ms | Metal 25/25 shared; Lam **25/25 exact** |
-| `white` (11,202 pts, sym, 4.2k poses, 1.3k refined) | ~171,000 ms | 19.86 ms | **2.20 ms** | 32.16 ms | Metal **25/25 exact**; Lam **25/25 exact** |
-| `under` (4,800 pts, 61.6k poses, 13.3k refined) | ~300,000 ms | 179.44 ms | **6.46 ms** (27.8× vs CPU) | 236.07 ms | Metal **25/25 exact**; Lam **25/25 exact** |
-| `screen` (7,840 pts, sym, 2.8k poses, 843 refined) | ~70,000 ms | 12.69 ms | **1.62 ms** | 23.11 ms | Metal 24/25 shared; Lam **25/25 exact** |
+| `cheek` (4,800 pts, 69.6k poses, 18.5k refined) | >170,000 ms | 4,639 ms | **41 ms** | 5,326 ms | Metal 24/25 shared; Lam **25/25 exact** |
+| `white` (11,202 pts, sym, 25.9k poses, 11.6k refined) | ~171,000 ms | 2,119 ms | **79 ms** | 2,202 ms | Metal **25/25 exact**; Lam **25/25 exact** |
+| `under` (4,800 pts, 73.5k poses, 18.2k refined) | ~300,000 ms | 2,610 ms | **81 ms** | 3,132 ms | Metal 25/25 shared; Lam **25/25 exact** |
+| `screen` (7,840 pts, sym, 24.6k poses, 12.4k refined) | ~70,000 ms | 2,550 ms | **51 ms** | 2,556 ms | Metal 25/25 shared; Lam **25/25 exact** |
 | `search-outline` (2D polygon silhouette) | 601,000 ms | **7.77 ms** | — | — | Unclipped rotated IoU + Fourier shortlist |
-| `check` (1,565-part `.ldr` assembly) | — | **2.34 ms** | — | — | Sweep-and-prune SAT + 3,086 mated connectors |
-| `build-atlas` (12,132 LDraw files -> 2,647 parts) | — | **0.41 s** | — | — | `mmap` + validate in **0.21–0.35 ms** |
+| `check` (LEGO 42130, 1,820 parts checked) | — | **131 ms** | — | — | SAT on solid boxes, 3,740 mated connectors |
+| `build-atlas` (12,692 LDraw files -> 4,315 parts) | — | **10–30 s** | — | — | Once per library; `mmap` + validate in under 1 ms |
 | `optimize-assembly` (2 coupled fairings + seam socket) | — | — | — | **115.4 ms** (280 VJP evals) | Socket gap `19.94 → 0.31 LDU`, `med_rel=2.09e-11` |
 
 ---
