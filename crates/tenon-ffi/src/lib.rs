@@ -12,10 +12,10 @@ use tenon_atlas::Atlas;
 use tenon_core::{ComputeBackend, PreparedSurface, SurfaceQuery};
 use tenon_cpu::CpuBackend;
 use tenon_cpu::outline::{OutlineQuery, search_outline};
-use tenon_cpu::verify::check_model;
+use tenon_cpu::verify::{check_model, overlap_depths};
 #[cfg(feature = "laminate")]
 use tenon_laminate::{AssemblyOptProblem, LaminateBackend, optimize_assembly};
-use tenon_ldraw::load_model;
+use tenon_ldraw::{PlacedPart, load_model};
 use tenon_metal::MetalBackend;
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
@@ -378,6 +378,71 @@ pub unsafe extern "C" fn tenon_check_model_json(
         json_to_cstr(&report)
     }));
     res.unwrap_or_else(|_| err_to_cstr("panic inside tenon_check_model_json"))
+}
+
+/// `tenon_check_model_json` for placed parts in memory: `[{"part_id", "rot", "pos"}, ...]`.
+///
+/// # Safety
+/// `handle` and `parts_json` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tenon_check_parts_json(
+    handle: *const TenonEngine,
+    parts_json: *const c_char,
+    tolerance_ldu: f32,
+) -> *mut c_char {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return err_to_cstr("null handle");
+        }
+        let eng = unsafe { &*handle };
+        let Some(text) = (unsafe { cstr_to_str(parts_json) }) else {
+            return err_to_cstr("invalid parts json");
+        };
+        let model: Vec<PlacedPart> = match serde_json::from_str(text) {
+            Ok(m) => m,
+            Err(e) => return err_to_cstr(format!("parts parse error: {e}")),
+        };
+        json_to_cstr(&eng.pool.install(|| check_model(&eng.atlas, &model, tolerance_ldu)))
+    }));
+    res.unwrap_or_else(|_| err_to_cstr("panic inside tenon_check_parts_json"))
+}
+
+#[derive(serde::Deserialize)]
+struct OverlapQuery {
+    candidates: Vec<Vec<PlacedPart>>,
+    #[serde(default)]
+    fixed: Vec<PlacedPart>,
+}
+
+/// How deep each candidate (a list of placed parts) is inside the fixed parts or itself:
+/// `{"candidates": [[part, ...], ...], "fixed": [part, ...]}` -> `{"depths", "missing_parts"}`.
+///
+/// # Safety
+/// `handle` and `query_json` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tenon_overlap_depths_json(
+    handle: *const TenonEngine,
+    query_json: *const c_char,
+    tolerance_ldu: f32,
+) -> *mut c_char {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return err_to_cstr("null handle");
+        }
+        let eng = unsafe { &*handle };
+        let Some(text) = (unsafe { cstr_to_str(query_json) }) else {
+            return err_to_cstr("invalid query json");
+        };
+        let q: OverlapQuery = match serde_json::from_str(text) {
+            Ok(q) => q,
+            Err(e) => return err_to_cstr(format!("overlap query parse error: {e}")),
+        };
+        let report = eng
+            .pool
+            .install(|| overlap_depths(&eng.atlas, &q.candidates, &q.fixed, tolerance_ldu));
+        json_to_cstr(&report)
+    }));
+    res.unwrap_or_else(|_| err_to_cstr("panic inside tenon_overlap_depths_json"))
 }
 
 /// Jointly optimize 6-DOF poses of multiple coupled LEGO parts using Laminate `@grad` AD.

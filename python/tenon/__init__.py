@@ -96,6 +96,12 @@ def _load_lib() -> ctypes.CDLL:
     lib.tenon_check_model_json.argtypes = [c_void_p, c_char_p, ctypes.c_float]
     lib.tenon_check_model_json.restype = c_void_p
 
+    lib.tenon_check_parts_json.argtypes = [c_void_p, c_char_p, ctypes.c_float]
+    lib.tenon_check_parts_json.restype = c_void_p
+
+    lib.tenon_overlap_depths_json.argtypes = [c_void_p, c_char_p, ctypes.c_float]
+    lib.tenon_overlap_depths_json.restype = c_void_p
+
     if hasattr(lib, "tenon_optimize_assembly_json"):
         lib.tenon_optimize_assembly_json.argtypes = [c_void_p, c_char_p]
         lib.tenon_optimize_assembly_json.restype = c_void_p
@@ -103,6 +109,11 @@ def _load_lib() -> ctypes.CDLL:
     lib.tenon_free_string.argtypes = [c_void_p]
     lib.tenon_free_string.restype = None
     return lib
+
+
+def _dumps(obj) -> bytes:
+    """JSON for the native library; NumPy arrays and scalars are welcome anywhere in it."""
+    return json.dumps(obj, default=lambda o: o.tolist()).encode("utf-8")
 
 
 def anchor_from_normal(pos: Sequence[float], normal: Sequence[float]) -> dict:
@@ -147,7 +158,7 @@ class PreparedSurface:
             ptr = self._engine._lib.tenon_search_prepared_surface_json(
                 self._engine._handle,
                 self._handle,
-                json.dumps(payload).encode("utf-8"),
+                _dumps(payload),
             )
             return self._engine._take_json(ptr)
 
@@ -291,7 +302,7 @@ class Engine:
             if not self._handle:
                 raise RuntimeError("Engine is closed")
             ptr = self._lib.tenon_search_outline_json(
-                self._handle, json.dumps(query).encode("utf-8")
+                self._handle, _dumps(query)
             )
             return self._take_json(ptr)
 
@@ -304,6 +315,35 @@ class Engine:
             )
             return self._take_json(ptr)
 
+    def check_parts(self, parts: Sequence[dict], tolerance_ldu: float = 0.35) -> dict:
+        """`check_model` for placed parts in memory: dicts with part_id, rot (3x3) and pos."""
+        with self._lock:
+            if not self._handle:
+                raise RuntimeError("Engine is closed")
+            ptr = self._lib.tenon_check_parts_json(
+                self._handle, _dumps(list(parts)), float(tolerance_ldu)
+            )
+            return self._take_json(ptr)
+
+    def overlap_depths(
+        self,
+        candidates: Sequence[Sequence[dict]],
+        fixed: Sequence[dict] = (),
+        tolerance_ldu: float = 0.35,
+    ) -> dict:
+        """How deep each candidate (a list of placed parts) is inside the fixed parts or itself.
+
+        Returns `depths` (LDU, 0 = clear) and `missing_parts`. Thousands of small checks per second.
+        """
+        query = {"candidates": [list(c) for c in candidates], "fixed": list(fixed)}
+        with self._lock:
+            if not self._handle:
+                raise RuntimeError("Engine is closed")
+            ptr = self._lib.tenon_overlap_depths_json(
+                self._handle, _dumps(query), float(tolerance_ldu)
+            )
+            return self._take_json(ptr)
+
     def optimize_assembly(self, problem: dict) -> dict:
         """Jointly optimize 6-DOF poses of multiple coupled LEGO parts via Laminate @grad AD."""
         with self._lock:
@@ -312,6 +352,6 @@ class Engine:
             if not hasattr(self._lib, "tenon_optimize_assembly_json"):
                 raise RuntimeError("Tenon library was built without the `laminate` feature")
             ptr = self._lib.tenon_optimize_assembly_json(
-                self._handle, json.dumps(problem).encode("utf-8")
+                self._handle, _dumps(problem)
             )
             return self._take_json(ptr)

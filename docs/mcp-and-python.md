@@ -20,7 +20,7 @@ Supports `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools
 | `release_surface` | `surface_id` | Free a cached prepared surface handle |
 | `search_surface` | `points`, `normals` | One-shot 3D surface search (`anchors`, `query`, `cell`, `pad`) |
 | `search_outline` | `polygon` | 2D polygon silhouette search (`colors`, `top`, `shortlist`, `angle_step_deg`) |
-| `check_model` | `model_path` | Static overlap + directional connector check on an `.ldr`/`.mpd` file (`tolerance_ldu=0.35`) |
+| `check_model` | `model_path` or `parts` | Static overlap + directional connector check on an `.ldr`/`.mpd` file or a list of placed parts (`tolerance_ldu=0.35`) |
 | `optimize_assembly` | `surfaces`, `parts` | Multi-part differentiable 6-DOF pose optimizer (`sockets`, `creases`, `clearances`, `config`) via Laminate `@grad` AD |
 
 ### Example `search_prepared_surface` Arguments
@@ -130,6 +130,11 @@ with Engine("parts.atlas", backend="auto", threads=4) as eng:
     report["open_sockets"]   # connectors nothing is attached to: kind, pos, axis, half_len
     report["missing_parts"]  # not in the atlas, so not checked
 
+    # The same for parts in memory; NumPy arrays are fine for rot and pos
+    report = eng.check_parts([{"part_id": "3001", "rot": np.eye(3), "pos": [0, 0, 0]}])
+    # Only overlaps, for many placements of a few parts next to the same fixed ones
+    eng.overlap_depths([[part_here], [part_there]], fixed=neighbours)["depths"]  # LDU, 0 = clear
+
     # 4. Multi-part Laminate @grad pose optimization
     opt = eng.optimize_assembly(problem_dict)
 ```
@@ -165,6 +170,8 @@ char* tenon_search_surface_json(
     float cell, float pad, const char* query_json);
 char* tenon_search_outline_json(const TenonEngine* handle, const char* query_json);
 char* tenon_check_model_json(const TenonEngine* handle, const char* ldr_path, float tolerance_ldu);
+char* tenon_check_parts_json(const TenonEngine* handle, const char* parts_json, float tolerance_ldu);
+char* tenon_overlap_depths_json(const TenonEngine* handle, const char* query_json, float tolerance_ldu);
 char* tenon_optimize_assembly_json(const TenonEngine* handle, const char* problem_json); // feature = "laminate"
 ```
 

@@ -51,7 +51,7 @@ Tenon strictly follows standard **LDraw coordinates** throughout every API:
    - `sockets`: inter-part connector or seam pairs (`part_a/pos_a/axis_a` ↔ `part_b/pos_b/axis_b`, where mated axes oppose: `axis_a + axis_b ≈ 0`).
    - `creases`: local-point-to-world-point anchors (`part_index`, `local_pos`, `target_pos`, `weight`).
    - `clearances` or `config.auto_clearance: true`: soft collision barriers between adjacent parts.
-6. **Verify physical buildability**: write your `.ldr` / `.mpd` and call `check_model` (`tolerance_ldu: 0.35`) to confirm zero unintended overlaps, an empty `missing_parts` (those are not checked) and that `joints` connects every part (clips, ball joints and hinges are not recognized yet). `open_sockets` lists free studs, pins, axles and holes to attach to.
+6. **Verify physical buildability**: call `check_model` (`tolerance_ldu: 0.35`) with your `.ldr` / `.mpd` file or a list of placed `parts`. From Python, `check_parts` does the same in memory, and `overlap_depths` tests many placements of a part next to its neighbours in under a millisecond. Look for zero unintended overlaps, an empty `missing_parts` (those are not checked) and `joints` that connect every part (clips, ball joints and hinges are not recognized yet). `open_sockets` lists free studs, pins, axles and holes to attach to.
 
 ---
 

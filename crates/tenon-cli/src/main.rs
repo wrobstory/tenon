@@ -9,7 +9,7 @@ use tenon_cpu::outline::{OutlineQuery, search_outline};
 use tenon_cpu::verify::check_model;
 #[cfg(feature = "laminate")]
 use tenon_laminate::{AssemblyOptProblem, LaminateBackend, optimize_assembly};
-use tenon_ldraw::{LDrawLibrary, RebrickableColors, load_model};
+use tenon_ldraw::{LDrawLibrary, PlacedPart, RebrickableColors, load_model};
 use tenon_metal::MetalBackend;
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -683,7 +683,7 @@ fn run_mcp_server(atlas_path: &PathBuf, choice: BackendChoice) -> Result<()> {
                     },
                     {
                         "name": "search_prepared_surface",
-                        "description": "Search catalog parts against a previously prepared surface_id (zero grid rebuild/upload).",
+                        "description": "Search catalog parts against a previously prepared surface_id (zero grid rebuild/upload). query.obstacles: parts already placed ([{part_id, rot, pos}]) that hits must keep clear of.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -736,14 +736,14 @@ fn run_mcp_server(atlas_path: &PathBuf, choice: BackendChoice) -> Result<()> {
                     },
                     {
                         "name": "check_model",
-                        "description": "Check an .ldr/.mpd LEGO model for potential overlaps and directional clean-room connectors.",
+                        "description": "Check a LEGO model for potential overlaps and directional clean-room connectors. Give either model_path (.ldr/.mpd) or parts ([{part_id, rot, pos}]).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "model_path": { "type": "string" },
+                                "parts": { "type": "array" },
                                 "tolerance_ldu": { "type": "number" }
-                            },
-                            "required": ["model_path"]
+                            }
                         }
                     },
                     {
@@ -899,15 +899,17 @@ fn dispatch_mcp_tool(
             Ok(serde_json::to_string(&rep)?)
         }
         "check_model" => {
-            let path = args
-                .get("model_path")
-                .and_then(|v| v.as_str())
-                .context("missing model_path")?;
             let tol = args
                 .get("tolerance_ldu")
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.35) as f32;
-            let placed = load_model(&PathBuf::from(path))?;
+            let placed: Vec<PlacedPart> = match args.get("parts") {
+                Some(parts) => serde_json::from_value(parts.clone())?,
+                None => {
+                    let path = args.get("model_path").and_then(|v| v.as_str());
+                    load_model(&PathBuf::from(path.context("missing model_path or parts")?))?
+                }
+            };
             let rep = check_model(atlas, &placed, tol);
             Ok(serde_json::to_string(&rep)?)
         }

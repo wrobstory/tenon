@@ -62,6 +62,58 @@ struct PlacedBoxes<'a> {
     boxes: &'a [SolidBox],
 }
 
+/// How deep each candidate is inside other parts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverlapReport {
+    /// Per candidate: its deepest overlap in LDU, 0 if it is clear.
+    pub depths: Vec<f32>,
+    /// Names of the parts that could not be checked, each once.
+    pub missing_parts: Vec<String>,
+}
+
+/// For many candidate placements of a few parts next to the same `fixed` ones: the deepest overlap
+/// within each candidate or between it and the fixed parts. Same test as [`check_model`].
+pub fn overlap_depths(
+    atlas: &Atlas,
+    candidates: &[Vec<PlacedPart>],
+    fixed: &[PlacedPart],
+    tolerance_ldu: f32,
+) -> OverlapReport {
+    let solids = |parts: &[PlacedPart]| -> Vec<PlacedSolid> {
+        parts
+            .iter()
+            .filter_map(|p| {
+                let boxes = atlas.part_boxes(atlas.part_index(&p.part_id)?);
+                PlacedSolid::new(boxes, row_major_to_mat3(p.rot), Vec3::from_array(p.pos), tolerance_ldu)
+            })
+            .collect()
+    };
+    let others = solids(fixed);
+    let depths = candidates
+        .par_iter()
+        .map(|c| {
+            let own = solids(c);
+            let pairs = own.iter().enumerate().flat_map(|(i, a)| {
+                own[i + 1..].iter().chain(&others).map(move |b| (a, b))
+            });
+            pairs
+                .filter(|(a, b)| a.may_touch(b, 0.0))
+                .map(|(a, b)| a.overlap(Vec3::ZERO, b, f32::INFINITY))
+                .fold(0.0, f32::max)
+        })
+        .collect();
+    let mut missing_parts: Vec<String> = candidates
+        .iter()
+        .flatten()
+        .chain(fixed)
+        .filter(|p| atlas.part_index(&p.part_id).is_none())
+        .map(|p| p.part_id.clone())
+        .collect();
+    missing_parts.sort_unstable();
+    missing_parts.dedup();
+    OverlapReport { depths, missing_parts }
+}
+
 struct InternalConnector {
     part_index: usize,
     kind: ConnectorKind,

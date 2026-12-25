@@ -6,7 +6,7 @@ use tenon_atlas::builder::{BuildConfig, build_atlas};
 use tenon_atlas::Atlas;
 use tenon_core::{Anchor, ComputeBackend, SurfaceMatch, SurfaceQuery, filter_candidates};
 use tenon_cpu::CpuBackend;
-use tenon_cpu::verify::check_model;
+use tenon_cpu::verify::{check_model, overlap_depths};
 use tenon_ldraw::{LDrawLibrary, PlacedPart};
 
 /// Four side walls of a square prism with half width `r` and height 40, along Y.
@@ -70,6 +70,14 @@ fn test_overlaps_renamed_parts_and_missing_parts() {
         let d = r.collisions[0].min_overlap_ldu;
         assert!((1.5..=3.0).contains(&d), "{d}");
     }
+    // Many placements at once: beside the tube, in its wall, and in each other
+    let bar = |x| vec![at("9001", x)];
+    let both = vec![at("9001", 100.0), at("9001", 103.0)];
+    let r = overlap_depths(&atlas, &[bar(50.0), bar(3.0), both, vec![]], &[at("9000", 0.0), at("777", 0.0)], 0.35);
+    let one = check_model(&atlas, &[at("9000", 0.0), at("9001", 3.0)], 0.35).collisions[0].min_overlap_ldu;
+    assert_eq!((r.depths[0], r.depths[3]), (0.0, 0.0));
+    assert!((r.depths[1] - one).abs() < 1e-4 && r.depths[2] > 5.0, "{:?}", r.depths);
+    assert_eq!(r.missing_parts, ["777"]);
     // Parts that cannot be checked are named
     let r = check_model(&atlas, &[at("9000", 0.0), at("777", 0.0), at("777", 9.0)], 0.35);
     assert_eq!((r.parts_checked, r.missing_from_atlas), (1, 2));
