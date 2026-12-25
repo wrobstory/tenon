@@ -21,7 +21,7 @@ All sections are 64-byte aligned for direct zero-copy `mmap` slicing (`bytemuck:
 | Section | Element Type | Size | Notes |
 |---|---|---:|---|
 | `AtlasHeader` | `AtlasHeader` | 144 B | Magic `TNAT`, version `3`, flags (`FLAG_HAS_COLORS`, `FLAG_LITTLE_ENDIAN`), offsets & lengths |
-| `parts` | `PartRecord` | 128 B | `color_bits: [u64; 4]`, `bbox_min/max`, `total_area`, `max_extent`, `mid_extent`, `axis_area`, `sym_flags`, table slices |
+| `parts` | `PartRecord` | 128 B | `color_bits: [u64; 4]`, `bbox_min/max`, `total_area`, `max_extent`, `mid_extent`, `axis_area`, `sym_flags` (mirror planes and, for parts without one, the sister part that is their mirror image), table slices |
 | `strings` | UTF-8 bytes | var | Part IDs and descriptions (validated UTF-8 at `Atlas::open()`) |
 | `coarse` | `SkinPoint` | **16 B** | 64 stratified skin points/part: `pos: [f32; 3]` + octahedral 2×16-bit `normal_oct: u32` |
 | `fine` | `SkinPoint` | **16 B** | 1024 stratified skin points/part |

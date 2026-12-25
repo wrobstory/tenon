@@ -21,6 +21,7 @@ Supports `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools
 | `search_surface` | `points`, `normals` | One-shot 3D surface search (`anchors`, `query`, `cell`, `pad`) |
 | `search_outline` | `polygon` | 2D polygon silhouette search (`colors`, `top`, `shortlist`, `angle_step_deg`) |
 | `check_model` | `model_path` or `parts` | Static overlap + directional connector check on an `.ldr`/`.mpd` file or a list of placed parts (`tolerance_ldu=0.35`) |
+| `mirror_parts` | `parts` | The placed parts on the other side of `x = 0`, with the mirrored sister part where there is one, `null` where there is none |
 | `optimize_assembly` | `surfaces`, `parts` | Multi-part differentiable 6-DOF pose optimizer (`sockets`, `creases`, `clearances`, `config`) via Laminate `@grad` AD |
 
 ### Example `search_prepared_surface` Arguments
@@ -45,7 +46,7 @@ Supports `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools
 }
 ```
 
-Optional in `query`: `obstacles` (placed parts, `[{"part_id", "rot", "pos"}]`), `max_overlap` (accepted overlap depth, default 0) and `max_shift` (how far a hit may move to get clear, default 15). The overlap test is the one `check_model` uses.
+Optional in `query`: `mirrorable` (only parts whose mirror image exists), `obstacles` (placed parts, `[{"part_id", "rot", "pos"}]`), `max_overlap` (accepted overlap depth, default 0) and `max_shift` (how far a hit may move to get clear, default 15). The overlap test is the one `check_model` uses.
 
 ### Example `optimize_assembly` Arguments
 
@@ -135,6 +136,9 @@ with Engine("parts.atlas", backend="auto", threads=4) as eng:
     # Only overlaps, for many placements of a few parts next to the same fixed ones
     eng.overlap_depths([[part_here], [part_there]], fixed=neighbours)["depths"]  # LDU, 0 = clear
 
+    # The other side of the bike: left wedges become right wedges; None if there is no such part
+    right = eng.mirror_parts(left)
+
     # 4. Multi-part Laminate @grad pose optimization
     opt = eng.optimize_assembly(problem_dict)
 ```
@@ -171,6 +175,7 @@ char* tenon_search_surface_json(
 char* tenon_search_outline_json(const TenonEngine* handle, const char* query_json);
 char* tenon_check_model_json(const TenonEngine* handle, const char* ldr_path, float tolerance_ldu);
 char* tenon_check_parts_json(const TenonEngine* handle, const char* parts_json, float tolerance_ldu);
+char* tenon_mirror_parts_json(const TenonEngine* handle, const char* parts_json);
 char* tenon_overlap_depths_json(const TenonEngine* handle, const char* query_json, float tolerance_ldu);
 char* tenon_optimize_assembly_json(const TenonEngine* handle, const char* problem_json); // feature = "laminate"
 ```

@@ -4,7 +4,8 @@
 use std::fs;
 use tenon_atlas::builder::{BuildConfig, build_atlas};
 use tenon_atlas::Atlas;
-use tenon_core::{Anchor, ComputeBackend, SurfaceMatch, SurfaceQuery, filter_candidates};
+use tenon_core::{Anchor, ComputeBackend, SurfaceMatch, SurfaceQuery, filter_candidates, mirror_parts};
+use tenon_core::row_major_to_mat3;
 use tenon_cpu::CpuBackend;
 use tenon_cpu::verify::{check_model, overlap_depths};
 use tenon_ldraw::{LDrawLibrary, PlacedPart};
@@ -132,5 +133,65 @@ fn test_search_keeps_clear_of_obstacles() {
     assert!(search(48.0, 0.0).matches.iter().all(|m| overlaps(m, 48.0) == 0));
     // In the way everywhere
     assert!(search(0.0, 15.0).matches.is_empty());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn test_mirror_image_of_a_part_without_a_mirror_plane() {
+    let dir = std::env::temp_dir().join(format!("tenon-mirror-{}", std::process::id()));
+    fs::create_dir_all(dir.join("parts")).unwrap();
+    // Prism on a triangle with three different sides, off-center, with a slanted top: no mirror plane.
+    // 9001 is its mirror image, turned a quarter; 9002 the same without a partner of its size.
+    let prism = |f: &dyn Fn([f32; 3]) -> [f32; 3]| {
+        let c = [[7.0, 0.0, 3.0], [87.0, 0.0, 3.0], [27.0, 0.0, 53.0]];
+        let top = [[7.0, 30.0, 3.0], [87.0, 50.0, 3.0], [27.0, 20.0, 53.0]];
+        let tri = |a, b, c| [a, b, c].map(|p| f(p).map(|v| v.to_string()).join(" ")).join(" ");
+        let mut t = format!("3 16 {}\n3 16 {}\n", tri(c[0], c[1], c[2]), tri(top[0], top[1], top[2]));
+        for i in 0..3 {
+            let j = (i + 1) % 3;
+            t += &format!("3 16 {}\n3 16 {}\n", tri(c[i], c[j], top[j]), tri(c[i], top[j], top[i]));
+        }
+        t
+    };
+    let left = prism(&|p| p);
+    let right = prism(&|[x, y, z]| [z, y, x]);
+    let alone = prism(&|[x, y, z]| [2.0 * x, y, z]);
+    for (id, text) in [("9000", left), ("9001", right), ("9002", alone)] {
+        fs::write(dir.join(format!("parts/{id}.dat")), format!("0 Prism\n{text}")).unwrap();
+    }
+    let path = dir.join("test.atlas");
+    build_atlas(&LDrawLibrary::open(&[&dir]).unwrap(), None, &path, &BuildConfig::default()).unwrap();
+    let atlas = Atlas::open(&path).unwrap();
+
+    let (s, c) = 0.6f32.sin_cos();
+    let rot = [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]];
+    let part = |id: &str| PlacedPart { part_id: id.into(), color: 4, rot, pos: [40.0, 5.0, -9.0] };
+    let mirrored = mirror_parts(&atlas, &[part("9000"), part("9001"), part("9002")]).unwrap();
+    assert!(mirrored[2].is_none());
+    for (from, to, expect) in [("9000", mirrored[0].as_ref().unwrap(), "9001"), ("9001", mirrored[1].as_ref().unwrap(), "9000")] {
+        assert_eq!((to.part_id.as_str(), to.color), (expect, 4));
+        assert!((row_major_to_mat3(to.rot).determinant() - 1.0).abs() < 1e-4);
+        // Every box corner of the original, mirrored, must be where the sister has its corners
+        let corners = |p: &PlacedPart, flip: f32| {
+            let b = atlas.parts()[atlas.part_index(&p.part_id).unwrap()];
+            let r = row_major_to_mat3(p.rot);
+            let mut v: Vec<[i32; 3]> = (0..8)
+                .map(|i| {
+                    let pick = |k: usize| if i >> k & 1 == 1 { b.bbox_max[k] } else { b.bbox_min[k] };
+                    let w = r * glam::Vec3::new(pick(0), pick(1), pick(2)) + glam::Vec3::from_array(p.pos);
+                    [w.x * flip, w.y, w.z].map(|v| (v * 10.0).round() as i32)
+                })
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(corners(&part(from), -1.0), corners(to, 1.0));
+        // and back again
+        let back = mirror_parts(&atlas, std::slice::from_ref(to)).unwrap().remove(0).unwrap();
+        assert_eq!(back.part_id, from);
+        assert!(back.pos.iter().zip(part(from).pos).all(|(a, b)| (a - b).abs() < 0.01), "{:?}", back.pos);
+    }
+    let query = SurfaceQuery { min_extent: 0.0, min_coarse_good: 0.0, mirrorable: true, ..Default::default() };
+    assert_eq!(filter_candidates(&atlas, &query).len(), 2);
     fs::remove_dir_all(&dir).unwrap();
 }

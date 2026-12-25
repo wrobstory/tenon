@@ -3,14 +3,14 @@
 
 use crate::{
     ATLAS_MAGIC, ATLAS_VERSION, AtlasHeader, COARSE_POINTS_PER_PART, ConnectorRecord,
-    FINE_POINTS_PER_PART, FLAG_HAS_COLORS, FLAG_LITTLE_ENDIAN, PART_LOOKUP_ONLY, SolidBox, OUTLINE_FOURIER_BINS,
-    OutlineView, PartRecord, SkinPoint, encode_oct_normal,
+    FINE_POINTS_PER_PART, FLAG_HAS_COLORS, FLAG_HAS_MIRRORS, FLAG_LITTLE_ENDIAN, OUTLINE_FOURIER_BINS, OutlineView,
+    PART_LOOKUP_ONLY, PartRecord, Reflection, SkinPoint, SolidBox, encode_oct_normal,
 };
 use crate::solid::solid_boxes;
 use anyhow::{Context, Result};
 use tenon_ldraw::{LDrawLibrary, PartGeometry, RebrickableColors, Triangle};
 use bytemuck::{Pod, bytes_of, cast_slice};
-use glam::{Vec2, Vec3};
+use glam::{Mat3, Vec2, Vec3};
 use rayon::prelude::*;
 use regex::Regex;
 use rustfft::{FftPlanner, num_complex::Complex};
@@ -52,6 +52,9 @@ pub struct BuildStats {
     pub total_connectors: usize,
     pub output_bytes: u64,
 }
+
+/// Of 256 skin samples.
+const MAX_MIRROR_MISSES: usize = 25;
 
 struct BakedPart {
     id: String,
@@ -121,6 +124,11 @@ pub fn build_atlas<P: AsRef<Path>>(
         .collect();
 
     baked.sort_by(|a, b| a.id.cmp(&b.id));
+    let mirrors: Vec<u32> =
+        (0..baked.len()).into_par_iter().map(|i| find_mirror_image(lib, &baked, i)).collect();
+    for (part, m) in baked.iter_mut().zip(mirrors) {
+        part.sym_flags |= m;
+    }
 
     let mut parts: Vec<PartRecord> = Vec::with_capacity(baked.len());
     let mut strings: Vec<u8> = Vec::new();
@@ -224,7 +232,7 @@ pub fn build_atlas<P: AsRef<Path>>(
     let color_ovf_off = cursor;
     let total_size = align64(cursor + (color_ovf.len() * std::mem::size_of::<u16>()) as u64);
 
-    let mut flags = FLAG_LITTLE_ENDIAN;
+    let mut flags = FLAG_LITTLE_ENDIAN | FLAG_HAS_MIRRORS;
     if rebrickable.is_some_and(|r| !r.is_empty()) {
         flags |= FLAG_HAS_COLORS;
     }
@@ -450,6 +458,82 @@ fn bake_part(
     })
 }
 
+/// `sym_flags` bits naming the mirror image of a part without a mirror plane: another part, or itself
+/// turned. Tries the parts of the same size and area in every orientation in which the boxes match.
+fn find_mirror_image(lib: &LDrawLibrary, baked: &[BakedPart], idx: usize) -> u32 {
+    let part = &baked[idx];
+    if part.sym_flags & 0b111 != 0 {
+        return 0;
+    }
+    let size = |p: &BakedPart| Vec3::from_array(p.bbox_max) - Vec3::from_array(p.bbox_min);
+    let center = |p: &BakedPart| 0.5 * (Vec3::from_array(p.bbox_max) + Vec3::from_array(p.bbox_min));
+    let mut best: Option<(usize, u32)> = None;
+    for (j, other) in baked.iter().enumerate() {
+        if (other.sym_flags & PART_LOOKUP_ONLY != 0 && j != idx)
+            || other.sym_flags & 0b111 != 0
+            || (other.max_extent - part.max_extent).abs() > 1.0
+            || (other.mid_extent - part.mid_extent).abs() > 1.0
+            || (other.total_area / part.total_area - 1.0).abs() > 0.03
+        {
+            continue;
+        }
+        let Some(geom) = lib.load_part(&other.id) else { continue };
+        let tris: Vec<(&Triangle, Vec3, f32)> = geom
+            .triangles
+            .iter()
+            .filter_map(|t| {
+                let n = (t.v1 - t.v0).cross(t.v2 - t.v0);
+                (n.length() > 0.5).then(|| (t, n.normalize(), 0.0))
+            })
+            .collect();
+        for s in Reflection::all() {
+            let m = s.matrix();
+            let turned = (m * size(part)).abs();
+            if (turned - size(other)).abs().max_element() > 1.0 {
+                continue;
+            }
+            let map = |p: Vec3| m * (p - center(part)) + center(other);
+            let limit = best.map_or(MAX_MIRROR_MISSES, |(n, _)| n - 1);
+            if let Some(n) = count_misses(&part.fine, &tris, map, m, 1.0, limit) {
+                best = Some((n, (j as u32 + 1) << 11 | s.0 << 5));
+                if n == 0 {
+                    return best.map_or(0, |(_, bits)| bits);
+                }
+            }
+        }
+    }
+    best.map_or(0, |(_, bits)| bits)
+}
+
+/// How many of about 256 skin samples, moved by `map`, are not on the triangles (within `tol` and with
+/// the same normal up to sign). `None` if more than `limit`.
+fn count_misses(
+    pts: &[SkinPoint],
+    tris: &[(&Triangle, Vec3, f32)],
+    map: impl Fn(Vec3) -> Vec3,
+    turn: Mat3,
+    tol: f32,
+    limit: usize,
+) -> Option<usize> {
+    let mut misses = 0;
+    for p in pts.iter().step_by((pts.len() / 256).max(1)) {
+        let (m, mn) = (map(Vec3::from_array(p.pos)), turn * p.normal());
+        // Unsigned normal test because uncertified parts can flip winding
+        let hit = tris.iter().any(|&(t, n, _)| {
+            mn.dot(n).abs() >= 0.70
+                && (m - t.v0).dot(n).abs() <= tol
+                && point_triangle_dist2(m, t.v0, t.v1, t.v2) <= tol * tol
+        });
+        if !hit {
+            misses += 1;
+            if misses > limit {
+                return None;
+            }
+        }
+    }
+    Some(misses)
+}
+
 fn sample_stratified(
     tris: &[(&Triangle, Vec3, f32)],
     cdf: &[f32],
@@ -498,32 +582,14 @@ fn compute_symmetry_flags(
     if pts.len() < 8 {
         return 0;
     }
-    // 256 samples are plenty here; at most 10% may miss their mirror image (small one-sided details)
-    let pts: Vec<&SkinPoint> = pts.iter().step_by((pts.len() / 256).max(1)).collect();
-    let max_misses = pts.len() / 10;
+    // At most 10% may miss their mirror image (small one-sided details)
     let mut flags = 0u32;
     for axis in 0..3 {
         let tol = (0.20 * ext[axis]).clamp(0.5, 2.0);
-        let mut misses = 0usize;
-        for p in &pts {
-            let mut m = Vec3::from_array(p.pos);
-            m[axis] = 2.0 * center[axis] - m[axis];
-            let mut mn = p.normal();
-            mn[axis] = -mn[axis];
-            // Unsigned normal test because uncertified parts can flip winding
-            let hit = tris.iter().any(|&(t, n, _)| {
-                mn.dot(n).abs() >= 0.70
-                    && (m - t.v0).dot(n).abs() <= tol
-                    && point_triangle_dist2(m, t.v0, t.v1, t.v2) <= tol * tol
-            });
-            if !hit {
-                misses += 1;
-                if misses > max_misses {
-                    break;
-                }
-            }
-        }
-        if misses <= max_misses {
+        let mut d = Vec3::ONE;
+        d[axis] = -1.0;
+        let m = Mat3::from_diagonal(d);
+        if count_misses(pts, tris, |p| m * (p - center) + center, m, tol, MAX_MIRROR_MISSES).is_some() {
             flags |= 1u32 << axis;
         }
     }

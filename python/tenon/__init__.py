@@ -102,6 +102,9 @@ def _load_lib() -> ctypes.CDLL:
     lib.tenon_overlap_depths_json.argtypes = [c_void_p, c_char_p, ctypes.c_float]
     lib.tenon_overlap_depths_json.restype = c_void_p
 
+    lib.tenon_mirror_parts_json.argtypes = [c_void_p, c_char_p]
+    lib.tenon_mirror_parts_json.restype = c_void_p
+
     if hasattr(lib, "tenon_optimize_assembly_json"):
         lib.tenon_optimize_assembly_json.argtypes = [c_void_p, c_char_p]
         lib.tenon_optimize_assembly_json.restype = c_void_p
@@ -323,6 +326,17 @@ class Engine:
             ptr = self._lib.tenon_check_parts_json(
                 self._handle, _dumps(list(parts)), float(tolerance_ldu)
             )
+            return self._take_json(ptr)
+
+    def mirror_parts(self, parts: Sequence[dict]) -> list[dict | None]:
+        """The same parts on the other side of x = 0, using the mirrored sister part where there is one.
+
+        None for parts that have no mirror image.
+        """
+        with self._lock:
+            if not self._handle:
+                raise RuntimeError("Engine is closed")
+            ptr = self._lib.tenon_mirror_parts_json(self._handle, _dumps(list(parts)))
             return self._take_json(ptr)
 
     def overlap_depths(

@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail};
 use tenon_atlas::Atlas;
 use tenon_atlas::builder::{BuildConfig, build_atlas};
-use tenon_core::{Anchor, ComputeBackend, PreparedSurface, SurfaceQuery};
+use tenon_core::{Anchor, ComputeBackend, PreparedSurface, SurfaceQuery, mirror_parts};
 use tenon_cpu::CpuBackend;
 use tenon_cpu::outline::{OutlineQuery, search_outline};
 use tenon_cpu::verify::check_model;
@@ -261,6 +261,10 @@ fn main() -> Result<()> {
                 a.parts().iter().filter(|p| p.is_lookup_only()).count()
             );
             println!("  Has colors:     {}", a.has_colors());
+            let twins = (0..a.parts().len())
+                .filter(|&i| a.mirror_image(i).is_some_and(|(j, _)| j != i))
+                .count();
+            println!("  Mirror images:  {} parts have a sister part", twins);
             println!("  Coarse points:  {} (16B each)", a.coarse_points().len());
             println!("  Fine points:    {} (16B each)", a.fine_points().len());
             println!("  Outline views:  {}", a.outline_views().len());
@@ -683,7 +687,7 @@ fn run_mcp_server(atlas_path: &PathBuf, choice: BackendChoice) -> Result<()> {
                     },
                     {
                         "name": "search_prepared_surface",
-                        "description": "Search catalog parts against a previously prepared surface_id (zero grid rebuild/upload). query.obstacles: parts already placed ([{part_id, rot, pos}]) that hits must keep clear of.",
+                        "description": "Search catalog parts against a previously prepared surface_id (zero grid rebuild/upload). query.obstacles: parts already placed ([{part_id, rot, pos}]) that hits must keep clear of. query.mirrorable: only parts with a mirror image.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -744,6 +748,15 @@ fn run_mcp_server(atlas_path: &PathBuf, choice: BackendChoice) -> Result<()> {
                                 "parts": { "type": "array" },
                                 "tolerance_ldu": { "type": "number" }
                             }
+                        }
+                    },
+                    {
+                        "name": "mirror_parts",
+                        "description": "The placed parts ([{part_id, rot, pos}]) on the other side of x = 0, with the mirrored sister part where there is one; null for parts without a mirror image.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": { "parts": { "type": "array" } },
+                            "required": ["parts"]
                         }
                     },
                     {
@@ -912,6 +925,11 @@ fn dispatch_mcp_tool(
             };
             let rep = check_model(atlas, &placed, tol);
             Ok(serde_json::to_string(&rep)?)
+        }
+        "mirror_parts" => {
+            let parts: Vec<PlacedPart> =
+                serde_json::from_value(args.get("parts").cloned().context("missing parts")?)?;
+            Ok(serde_json::to_string(&mirror_parts(atlas, &parts)?)?)
         }
         #[cfg(feature = "laminate")]
         "optimize_assembly" => {

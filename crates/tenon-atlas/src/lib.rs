@@ -14,7 +14,7 @@ mod solid;
 
 use anyhow::{Context, Result, bail};
 use bytemuck::{Pod, Zeroable, cast_slice};
-use glam::Vec3;
+use glam::{Mat3, Vec3};
 use memmap2::Mmap;
 use rustc_hash::FxHashMap;
 use std::fs::File;
@@ -34,6 +34,9 @@ pub const OUTLINE_VIEWS_PER_PART: usize = 3;
 pub const FLAG_HAS_COLORS: u32 = 1 << 0;
 /// Header flag: little-endian encoding (current standard format).
 pub const FLAG_LITTLE_ENDIAN: u32 = 1 << 1;
+
+/// Header flag: parts without a mirror plane know which part is their mirror image, if there is one.
+pub const FLAG_HAS_MIRRORS: u32 = 1 << 2;
 
 /// `PartRecord::sym_flags` bit: renamed part or subpart. Found by its name, left out of searches.
 pub const PART_LOOKUP_ONLY: u32 = 1 << 4;
@@ -158,10 +161,36 @@ pub struct PartRecord {
     pub color_ovf_len: u32,
     /// Bits 0..2: mirror-symmetric across local X, Y, Z center planes (scale-aware + normal-checked).
     /// Bit 3: BFC-certified part. Bit 4: [`PART_LOOKUP_ONLY`].
+    /// Bits 5..11 and 11..32: [`Reflection`] and 1 + index of the part that looks like this one in a
+    /// mirror, for parts without a mirror plane; 0 if there is none.
     pub sym_flags: u32,
 }
 
 const _: () = assert!(std::mem::size_of::<PartRecord>() == 144);
+
+/// One of the 48 ways to map the axes onto each other (6 orders times 8 signs); half are reflections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reflection(pub u32);
+
+impl Reflection {
+    pub const COUNT: u32 = 48;
+
+    pub fn matrix(self) -> Mat3 {
+        const ORDERS: [[usize; 3]; 6] =
+            [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+        let order = ORDERS[(self.0 / 8) as usize];
+        Mat3::from_cols_array_2d(&std::array::from_fn(|col| {
+            let mut v = [0.0; 3];
+            v[order[col]] = if self.0 >> col & 1 == 1 { -1.0 } else { 1.0 };
+            v
+        }))
+    }
+
+    /// All 24 that turn a left part into a right one.
+    pub fn all() -> impl Iterator<Item = Self> {
+        (0..Self::COUNT).map(Self).filter(|s| s.matrix().determinant() < 0.0)
+    }
+}
 
 impl PartRecord {
     #[inline]
@@ -391,6 +420,11 @@ impl Atlas {
                     FINE_POINTS_PER_PART
                 );
             }
+            if (p.sym_flags >> 11) as usize > parts.len()
+                || (p.sym_flags >> 5 & 63) >= Reflection::COUNT
+            {
+                bail!("corrupt atlas: bad mirror image in part record {i}");
+            }
             let id_bytes = &atlas.strings()[p.id_off as usize..(p.id_off + p.id_len) as usize];
             let id_str = std::str::from_utf8(id_bytes)
                 .with_context(|| format!("non-UTF8 part id in record {i}"))?;
@@ -521,6 +555,34 @@ impl Atlas {
     pub fn part_boxes(&self, idx: usize) -> &[SolidBox] {
         let p = &self.parts()[idx];
         &self.collision_boxes()[p.box_off as usize..(p.box_off + p.box_len) as usize]
+    }
+
+    /// False for atlases built before mirror images were recorded: then only parts with a mirror plane
+    /// have one.
+    pub fn has_mirrors(&self) -> bool {
+        self.header.flags & FLAG_HAS_MIRRORS != 0
+    }
+
+    /// The part that looks like part `idx` in a mirror, and the reflection from this part's axes to
+    /// that part's. Both are taken around the centers of the bounding boxes.
+    pub fn mirror_image(&self, idx: usize) -> Option<(usize, Mat3)> {
+        let p = &self.parts()[idx];
+        if let Some(axis) = (0..3).find(|&k| p.is_symmetric_axis(k)) {
+            let mut d = Vec3::ONE;
+            d[axis] = -1.0;
+            return Some((idx, Mat3::from_diagonal(d)));
+        }
+        let other = (p.sym_flags >> 11).checked_sub(1)?;
+        Some((other as usize, Reflection(p.sym_flags >> 5 & 63).matrix()))
+    }
+
+    /// Part and pose that look like part `idx` at `rot`, `pos` in a mirror at x = 0.
+    pub fn mirrored(&self, idx: usize, rot: Mat3, pos: Vec3) -> Option<(usize, Mat3, Vec3)> {
+        let (other, s) = self.mirror_image(idx)?;
+        let x = Mat3::from_diagonal(Vec3::new(-1.0, 1.0, 1.0));
+        let center = |i: usize| Vec3::from_array(self.parts()[i].bbox_center());
+        let r = x * rot * s.transpose();
+        Some((other, r, x * (rot * center(idx) + pos) - r * center(other)))
     }
 
     #[inline]

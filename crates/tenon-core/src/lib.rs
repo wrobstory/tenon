@@ -250,6 +250,8 @@ pub struct SurfaceQuery {
     pub part_ids: Vec<String>,
     /// Case-sensitive substring exclusions on part description.
     pub exclude_desc_terms: Vec<String>,
+    /// Only parts whose mirror image exists, so that the other side can be built as well.
+    pub mirrorable: bool,
     /// Parts already in the model. Hits that overlap them (as `check_model` sees it) are moved to the
     /// best-scoring clear spot nearby, or dropped.
     pub obstacles: Vec<PlacedPart>,
@@ -307,6 +309,7 @@ impl Default for SurfaceQuery {
             .into_iter()
             .map(String::from)
             .collect(),
+            mirrorable: false,
             obstacles: Vec::new(),
             max_overlap: 0.0,
             max_shift: 15.0,
@@ -355,7 +358,9 @@ pub fn filter_candidates(atlas: &Atlas, query: &SurfaceQuery) -> Vec<u32> {
             if let Some(idx) = atlas.part_index(id) {
                 if seen.insert(idx) {
                     let p = &parts[idx];
-                    if query.symmetric && p.sym_mask() == 0 {
+                    if query.symmetric && p.sym_mask() == 0
+                        || query.mirrorable && atlas.mirror_image(idx).is_none()
+                    {
                         continue;
                     }
                     out.push(idx as u32);
@@ -371,7 +376,9 @@ pub fn filter_candidates(atlas: &Atlas, query: &SurfaceQuery) -> Vec<u32> {
         {
             continue;
         }
-        if query.symmetric && p.sym_mask() == 0 {
+        if query.symmetric && p.sym_mask() == 0
+            || query.mirrorable && atlas.mirror_image(idx).is_none()
+        {
             continue;
         }
         // Tight upper bound: maximum possible coarse `good` is `0.5 * total_area`
@@ -1122,6 +1129,28 @@ fn clear_pose(
     None
 }
 
+/// The same parts on the other side of the plane x = 0; `None` for parts that have no mirror image.
+pub fn mirror_parts(atlas: &Atlas, parts: &[PlacedPart]) -> Result<Vec<Option<PlacedPart>>> {
+    parts
+        .iter()
+        .map(|p| {
+            let Some(idx) = atlas.part_index(&p.part_id) else {
+                bail!("part {} is not in the atlas", p.part_id);
+            };
+            let m = atlas.mirrored(idx, row_major_to_mat3(p.rot), Vec3::from_array(p.pos));
+            if m.is_none() && !atlas.has_mirrors() {
+                bail!("this atlas does not know mirror images; rebuild it with `tenon build-atlas`");
+            }
+            Ok(m.map(|(i, rot, pos)| PlacedPart {
+                part_id: if i == idx { p.part_id.clone() } else { atlas.part_id(i).to_string() },
+                color: p.color,
+                rot: mat3_to_row_major(rot),
+                pos: pos.to_array(),
+            }))
+        })
+        .collect()
+}
+
 /// Rodrigues rotation matrix from an axis-angle vector `w`.
 #[inline]
 pub fn rodrigues(w: Vec3) -> Mat3 {
@@ -1268,6 +1297,9 @@ pub trait ComputeBackend: Send + Sync {
     ) -> Result<SearchReport> {
         let t_total = std::time::Instant::now();
         query.validate()?;
+        if query.mirrorable && !atlas.has_mirrors() {
+            bail!("this atlas does not know mirror images; rebuild it with `tenon build-atlas`");
+        }
         let candidates = filter_candidates(atlas, query);
         let mut missing_obstacles = Vec::new();
         let mut obstacles = Vec::with_capacity(query.obstacles.len());

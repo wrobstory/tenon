@@ -9,7 +9,7 @@
 
 use anyhow::{Result, bail};
 use tenon_atlas::Atlas;
-use tenon_core::{ComputeBackend, PreparedSurface, SurfaceQuery};
+use tenon_core::{ComputeBackend, PreparedSurface, SurfaceQuery, mirror_parts};
 use tenon_cpu::CpuBackend;
 use tenon_cpu::outline::{OutlineQuery, search_outline};
 use tenon_cpu::verify::{check_model, overlap_depths};
@@ -405,6 +405,36 @@ pub unsafe extern "C" fn tenon_check_parts_json(
         json_to_cstr(&eng.pool.install(|| check_model(&eng.atlas, &model, tolerance_ldu)))
     }));
     res.unwrap_or_else(|_| err_to_cstr("panic inside tenon_check_parts_json"))
+}
+
+/// The placed parts seen in a mirror at x = 0, as buildable parts: a JSON list with `null` where a part
+/// has no mirror image.
+///
+/// # Safety
+/// `handle` and `parts_json` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tenon_mirror_parts_json(
+    handle: *const TenonEngine,
+    parts_json: *const c_char,
+) -> *mut c_char {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return err_to_cstr("null handle");
+        }
+        let eng = unsafe { &*handle };
+        let Some(text) = (unsafe { cstr_to_str(parts_json) }) else {
+            return err_to_cstr("invalid parts json");
+        };
+        let parts: Vec<PlacedPart> = match serde_json::from_str(text) {
+            Ok(p) => p,
+            Err(e) => return err_to_cstr(format!("parts parse error: {e}")),
+        };
+        match mirror_parts(&eng.atlas, &parts) {
+            Ok(mirrored) => json_to_cstr(&mirrored),
+            Err(e) => err_to_cstr(e),
+        }
+    }));
+    res.unwrap_or_else(|_| err_to_cstr("panic inside tenon_mirror_parts_json"))
 }
 
 #[derive(serde::Deserialize)]

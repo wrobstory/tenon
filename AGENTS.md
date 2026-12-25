@@ -42,6 +42,7 @@ Tenon strictly follows standard **LDraw coordinates** throughout every API:
    - `min_extent` / `max_extent`: LDU bounding-box span filter (e.g. `[60, 260]` for 3–13 stud panels).
    - `colors`: LDraw color IDs (e.g. `[4, 15]` for Red/White) when `has_colors == true`.
    - `out_penalty`: increase (e.g. `1.2–2.0`) when fairing protrusion must be strictly avoided.
+   - `mirrorable`: `true` for one of a left/right pair, so that `mirror_parts` can build the other side.
    - `obstacles`: parts already placed near the target (`[{"part_id", "rot", "pos"}]`). Hits that would overlap them move to the best clear spot within `max_shift` (15 LDU) or drop out, so do not filter hits with `check_model` afterwards. `max_overlap` (0) is the overlap depth you accept.
    - `part_ids`: pass an explicit whitelist to re-score or re-anchor a short list of favorite parts in `<1 ms`.
 4. **Match 2D profiles**: for flat plates, decals, windscreens, or side-view cutouts, call `search_outline` with a 2D polygon `[[u, v], ...]` in LDU.
