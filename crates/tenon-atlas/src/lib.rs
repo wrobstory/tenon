@@ -3,7 +3,7 @@
 //! Compiles an LDraw library (+ optional Rebrickable color availability) once into a single
 //! 64-byte-aligned binary file published atomically via temp-file rename (safe against live
 //! `mmap` readers) with full per-record validation at open time:
-//! - Compact 16-byte GPU-aligned coarse (64-pt) & fine (256-pt) skin points (`pos: [f32;3]` + octahedral normal `u32`)
+//! - Compact 16-byte GPU-aligned coarse (64-pt) & fine (1024-pt) skin points (`pos: [f32;3]` + octahedral normal `u32`)
 //! - Uniform per-sample area weights derived from `PartRecord.total_area` (exact integer-count scoring)
 //! - Scale-aware normal+position 3-axis mirror-symmetry flags, bounding boxes, & axis normal-area weights
 //! - Precomputed 3-view 64x64 bit-packed silhouette masks, centroids, & DC-normalized Fourier descriptors
@@ -23,7 +23,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const ATLAS_MAGIC: [u8; 4] = *b"TNAT";
 pub const ATLAS_VERSION: u32 = 2;
 pub const COARSE_POINTS_PER_PART: usize = 64;
-pub const FINE_POINTS_PER_PART: usize = 256;
+/// 256 is too few: on large parts the score is then off by up to 25%, and because the search keeps the
+/// best of thousands, lucky samples rise to the top.
+pub const FINE_POINTS_PER_PART: usize = 1024;
 pub const OUTLINE_FOURIER_BINS: usize = 32;
 pub const OUTLINE_VIEWS_PER_PART: usize = 3;
 

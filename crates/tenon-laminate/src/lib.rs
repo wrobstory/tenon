@@ -15,7 +15,7 @@ use tenon_atlas::{Atlas, SkinPoint, decode_oct_normal};
 use tenon_core::{
     CoarsePoseTask, ComputeBackend, PreparedSurface, RefineResult, RefineTask, SurfaceGrid,
 };
-use tenon_cpu::refine_analytic_icp;
+use tenon_cpu::{ScoreCriteria, refine_analytic_icp};
 use ffi::{
     LamCoarseTask, LamFineScoreTask, LamGridMeta, LamSurfSite, LamVec3, call_coarse_screen,
     call_fine_score,
@@ -24,6 +24,9 @@ use glam::{Mat3, Vec3};
 use rayon::prelude::*;
 use std::any::Any;
 use std::sync::{Arc, Mutex};
+
+/// Fixed sample count of the compiled Laminate `fineScore` kernel (see `laminate/tenon.lay`).
+const FINE_KERNEL_POINTS: usize = 256;
 
 pub use optimizer::{
     AssemblyOptConfig, AssemblyOptProblem, AssemblyOptReport, AssemblyPartSpec,
@@ -243,6 +246,11 @@ impl ComputeBackend for LaminateBackend {
                     r0,
                     t0,
                     symmetric,
+                    ScoreCriteria {
+                        tol: task.r0[3],
+                        off: task.r1[3],
+                        out_penalty: task.r2[3],
+                    },
                 )
             })
             .collect();
@@ -253,7 +261,7 @@ impl ComputeBackend for LaminateBackend {
         for (idx, (task, pose)) in tasks.iter().zip(refined.iter()).enumerate() {
             if let Some((r_ref, t_ref)) = pose {
                 let off = task.r1[3] as f64;
-                score_tasks.push(LamFineScoreTask {
+                let base = LamFineScoreTask {
                     r0: LamVec3 {
                         x: r_ref.x_axis.x as f64,
                         y: r_ref.y_axis.x as f64,
@@ -280,8 +288,17 @@ impl ComputeBackend for LaminateBackend {
                     off2: off * off,
                     out_pen: task.r2[3] as f64,
                     half_pt_area: 0.5 * (task.t_area[3] as f64),
-                });
-                surviving_indices.push(idx);
+                };
+                // The compiled `fineScore` kernel reads at most 256 points per task: hand it the
+                // skin in blocks and add the areas up below.
+                for start in (0..base.pt_len).step_by(FINE_KERNEL_POINTS) {
+                    score_tasks.push(LamFineScoreTask {
+                        pt_off: base.pt_off + start,
+                        pt_len: (base.pt_len - start).min(FINE_KERNEL_POINTS as i32),
+                        ..base
+                    });
+                    surviving_indices.push(idx);
+                }
             }
         }
 
@@ -307,8 +324,14 @@ impl ComputeBackend for LaminateBackend {
         for (&orig_idx, fo) in surviving_indices.iter().zip(fine_outs.iter()) {
             let (r_ref, t_ref) = refined[orig_idx].unwrap();
             let part_idx = tasks[orig_idx].meta[2];
+            let prev = results[orig_idx].scores;
             results[orig_idx] = RefineResult {
-                scores: [fo.score as f32, fo.good as f32, fo.out as f32, 1.0],
+                scores: [
+                    prev[0] + fo.score as f32,
+                    prev[1] + fo.good as f32,
+                    prev[2] + fo.out as f32,
+                    1.0,
+                ],
                 r0: [r_ref.x_axis.x, r_ref.y_axis.x, r_ref.z_axis.x, 0.0],
                 r1: [r_ref.x_axis.y, r_ref.y_axis.y, r_ref.z_axis.y, 0.0],
                 r2: [r_ref.x_axis.z, r_ref.y_axis.z, r_ref.z_axis.z, 0.0],

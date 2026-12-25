@@ -87,7 +87,7 @@ Full JSON schemas for every MCP tool and Python binding live in [`docs/mcp-and-p
    - All backends (`tenon-cpu`, `tenon-metal`, `tenon-laminate`, and any future `wgpu`/CUDA backend) implement only the 3 methods on `tenon_core::ComputeBackend`: `prepare_surface`, `score_coarse`, and `refine_batch`. Do **not** duplicate `search_surface` orchestration in backends.
    - Grid quantization MUST use round-half-to-even (`f32::round_ties_even()` on CPU, `rint()` on Metal, exact ties-to-even `roundClamp512` in Laminate).
    - Scoring MUST use exact integer sample counts multiplied once by `0.5 * pt_area`.
-   - ICP refinement MUST NOT early-exit before reaching the final 9-LDU gate (`iter >= 4`), and MUST use `L2` translation norm clamping `<= 25.0` LDU.
+   - ICP refinement MUST NOT early-exit before reaching the final 9-LDU gate (`iter >= 9` of 12), MUST return the best-scoring pose of the descent rather than the last one, and MUST use `L2` translation norm clamping `<= 25.0` LDU.
    - Metal pipelines MUST compile with `MTLMathMode::Safe`, verify `threadExecutionWidth == 32`, and check `MTLCommandBuffer::status()`.
 3. **Atlas v2 safety (`tenon-atlas`)**:
    - Magic bytes are `TNAT`, version `2`, little-endian flag set.
