@@ -336,17 +336,18 @@ pub fn check_model(atlas: &Atlas, model: &[PlacedPart], tolerance_ldu: f32) -> M
     for (i, j) in fits {
         if (conns[i].kind, conns[j].kind) == (Axle, AxleHole) {
             let degrees = cross_angle(conns[i].arm, conns[j].arm);
-            if degrees > MAX_AXLE_TURN {
-                let (axle, hole) = (conns[i].part_index, conns[j].part_index);
-                let holes: Vec<Vec3> = on_axle[&axle]
-                    .iter()
-                    .filter(|(k, _)| conns[*k].axis.dot(conns[i].axis).abs() > 0.95)
-                    .map(|&(_, h)| conns[h].arm)
-                    .collect();
-                let holes_apart = holes
-                    .iter()
-                    .flat_map(|a| holes.iter().map(|b| cross_angle(*a, *b)))
-                    .fold(0.0, f32::max);
+            let (axle, hole) = (conns[i].part_index, conns[j].part_index);
+            let holes: Vec<Vec3> = on_axle[&axle]
+                .iter()
+                .filter(|(k, _)| conns[*k].axis.dot(conns[i].axis).abs() > 0.95)
+                .map(|&(_, h)| conns[h].arm)
+                .collect();
+            let holes_apart = holes
+                .iter()
+                .flat_map(|a| holes.iter().map(|b| cross_angle(*a, *b)))
+                .fold(0.0, f32::max);
+            // An axle drawn halfway between two holes that disagree is only half as far off
+            if degrees > if holes_apart > MAX_AXLE_TURN { 0.5 * MAX_AXLE_TURN } else { MAX_AXLE_TURN } {
                 turned_axles.push(TurnedAxle { axle, hole, degrees, holes_apart });
             }
         }

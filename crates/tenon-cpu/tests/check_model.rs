@@ -415,10 +415,12 @@ fn test_turned_axles() {
     build_atlas(&LDrawLibrary::open(&[&dir]).unwrap(), None, &path, &BuildConfig::default()).unwrap();
     let atlas = Atlas::open(&path).unwrap();
 
-    let check = |hole: &str, degrees: f32| {
+    let turned = |id: &str, degrees: f32, y: f32| {
         let (sin, cos) = degrees.to_radians().sin_cos();
-        let axle = PlacedPart { rot: [[cos, 0.0, sin], [0.0, 1.0, 0.0], [-sin, 0.0, cos]], ..at("9000", 0.0) };
-        let r = check_model(&atlas, &[at(hole, 0.0), axle], 0.35);
+        PlacedPart { rot: [[cos, 0.0, sin], [0.0, 1.0, 0.0], [-sin, 0.0, cos]], pos: [0.0, y, 0.0], ..at(id, 0.0) }
+    };
+    let check = |hole: &str, degrees: f32| {
+        let r = check_model(&atlas, &[at(hole, 0.0), turned("9000", degrees, 0.0)], 0.35);
         assert_eq!(r.joints, [(0, 1)]);
         let apart = if hole == "9002" { 45.0 } else { 0.0 };
         assert!(r.turned_axles.iter().all(|t| (t.holes_apart - apart).abs() < 0.1), "{:?}", r.turned_axles);
@@ -428,4 +430,12 @@ fn test_turned_axles() {
     assert_eq!((check("9001", 30.0), check("9001", 110.0)), (vec![(1, 0, 30.0)], vec![(1, 0, 20.0)]));
     // Whichever way the axle is turned, it fits one of the two holes at most: `holes_apart`
     assert_eq!((check("9002", 0.0), check("9002", 45.0)), (vec![(1, 0, 45.0)], vec![(1, 0, 45.0)]));
+    // Halfway between two holes the axle is close to both, but they are too far apart
+    let between = |degrees: f32| {
+        let parts = [turned("9001", 0.0, -20.0), turned("9001", degrees, 20.0), turned("9000", degrees / 2.0, 0.0)];
+        let r = check_model(&atlas, &parts, 0.35);
+        assert_eq!(r.joints, [(0, 2), (1, 2)]);
+        r.turned_axles.iter().map(|t| (t.hole, t.degrees.round(), t.holes_apart.round())).collect::<Vec<_>>()
+    };
+    assert_eq!((between(8.0), between(16.0)), (vec![], vec![(0, 8.0, 16.0), (1, 8.0, 16.0)]));
 }
