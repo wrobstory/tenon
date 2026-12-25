@@ -47,10 +47,15 @@ pub struct ModelCheckReport {
     pub elapsed_ms: f64,
     pub collisions: Vec<CollisionPair>,
     pub open_sockets: Vec<WorldConnector>,
-    /// Pairs of parts held together by at least one stud, pin or axle. Clips, bars, ball joints and
-    /// hinges are not recognized yet, so a part missing here is not necessarily loose.
+    /// Pairs of parts held together by at least one stud, pin, axle, bar in a clip or hole, tow ball or
+    /// click hinge. Not recognized: brick and plate hinges, big ball joints, chain links, tyres on
+    /// their rims and gears that only mesh.
     #[serde(default)]
     pub joints: Vec<(usize, usize)>,
+    /// The parts that are in the atlas, in groups connected by `joints`, largest first. One group
+    /// means that everything holds together.
+    #[serde(default)]
+    pub groups: Vec<Vec<usize>>,
 }
 
 /// A placed part with its solid boxes, in world space for overlaps and in part coordinates for studs.
@@ -263,19 +268,28 @@ pub fn check_model(atlas: &Atlas, model: &[PlacedPart], tolerance_ldu: f32) -> M
         }
     }
 
-    // Pins and axles go through any number of holes. Every shaft against every hole:
+    // Pins, axles and bars go through any number of holes. Every shaft against every hole:
     // ponytail: quadratic, fine for 5,000 parts; use a grid if models get much bigger
-    use ConnectorKind::{Axle, AxleHole, Pin, PinHole, Stud};
-    let holes: Vec<usize> =
-        (0..n_conns).filter(|&i| matches!(conns[i].kind, AxleHole | PinHole)).collect();
-    let shafts: Vec<usize> =
-        (0..n_conns).filter(|&i| matches!(conns[i].kind, Pin | Axle | Stud)).collect();
-    let fits: Vec<(usize, usize)> = shafts
+    use ConnectorKind::{Axle, AxleHole, Ball, BallSocket, Bar, BarHole, Hinge, Pin, PinHole, Stud};
+    let of = |wanted: &dyn Fn(ConnectorKind) -> bool| -> Vec<usize> {
+        (0..n_conns).filter(|&i| wanted(conns[i].kind)).collect()
+    };
+    let holes = of(&|k| matches!(k, AxleHole | PinHole));
+    let bar_holes = of(&|k| matches!(k, BarHole | Stud | AxleHole));
+    let sockets = of(&|k| k == BallSocket);
+    let hinges = of(&|k| k == Hinge);
+    let fits: Vec<(usize, usize)> = of(&|k| matches!(k, Pin | Axle | Stud | Bar | Ball | Hinge))
         .par_iter()
         .flat_map_iter(|&i| {
             let conns = &conns;
-            let holes = holes.iter().copied();
-            holes.filter(move |&j| shaft_in_hole(&conns[i], &conns[j])).map(move |j| (i, j))
+            let (partners, fit): (&[usize], fn(&InternalConnector, &InternalConnector) -> bool) =
+                match conns[i].kind {
+                    Bar => (&bar_holes, shaft_in_hole),
+                    Ball => (&sockets, ball_in_socket),
+                    Hinge => (&hinges, hinge_halves_meet),
+                    _ => (&holes, shaft_in_hole),
+                };
+            partners.iter().copied().filter(move |&j| fit(&conns[i], &conns[j])).map(move |j| (i, j))
         })
         .collect();
     for (i, j) in fits {
@@ -307,6 +321,10 @@ pub fn check_model(atlas: &Atlas, model: &[PlacedPart], tolerance_ldu: f32) -> M
     }
     joints.sort_unstable();
     joints.dedup();
+    let groups = connected_groups(
+        (0..model.len()).filter(|&i| atlas.part_index(&model[i].part_id).is_some()),
+        &joints,
+    );
 
     let mated_connectors = conns.iter().filter(|c| c.mated).count();
     let open_sockets: Vec<WorldConnector> = conns
@@ -339,7 +357,34 @@ pub fn check_model(atlas: &Atlas, model: &[PlacedPart], tolerance_ldu: f32) -> M
         collisions,
         open_sockets,
         joints,
+        groups,
     }
+}
+
+/// The parts in groups connected by `joints` (sorted pairs, smaller index first), largest first.
+fn connected_groups(parts: impl Iterator<Item = usize>, joints: &[(usize, usize)]) -> Vec<Vec<usize>> {
+    let mut parent: FxHashMap<usize, usize> = parts.map(|i| (i, i)).collect();
+    fn root(parent: &mut FxHashMap<usize, usize>, mut i: usize) -> usize {
+        while parent[&i] != i {
+            let up = parent[&parent[&i]];
+            parent.insert(i, up);
+            i = up;
+        }
+        i
+    }
+    for &(a, b) in joints {
+        let (a, b) = (root(&mut parent, a), root(&mut parent, b));
+        parent.insert(a.max(b), a.min(b));
+    }
+    let mut members: Vec<usize> = parent.keys().copied().collect();
+    members.sort_unstable();
+    let mut groups: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+    for i in members {
+        groups.entry(root(&mut parent, i)).or_default().push(i);
+    }
+    let mut groups: Vec<Vec<usize>> = groups.into_values().collect();
+    groups.sort_unstable_by_key(|g| (std::cmp::Reverse(g.len()), g[0]));
+    groups
 }
 
 /// A stud (-Y) sits in an anti-stud (+Y).
@@ -354,40 +399,62 @@ fn connectors_mate_physically(a: ConnectorKind, ax_a: Vec3, b: ConnectorKind, ax
 }
 
 /// A pin in a pin hole, or an axle in an axle or pin hole, on one line and at least 4 LDU deep.
-/// A stud fills the last 4 LDU of a pin hole.
+/// A stud fills the last 4 LDU of a pin hole. A bar goes into a clip, a hole of its size, an axle
+/// hole or a hollow stud; in a solid stud it is a collision.
 #[inline]
 fn shaft_in_hole(shaft: &InternalConnector, hole: &InternalConnector) -> bool {
     use ConnectorKind::*;
-    // The middle of a stud is 2 LDU above its clutch plane
-    let (pos, half_len, deep) = match (shaft.kind, hole.kind) {
-        (Pin, PinHole) | (Axle, AxleHole) | (Axle, PinHole) => (shaft.pos, shaft.half_len, 4.0),
-        (Stud, PinHole) => (shaft.pos + 2.0 * shaft.axis, 2.0, 3.0),
+    let deep = match (shaft.kind, hole.kind) {
+        (Pin, PinHole) | (Axle, AxleHole) | (Axle, PinHole) | (Bar, AxleHole) => 4.0,
+        (Stud, PinHole) | (Bar, BarHole) | (Bar, Stud) => 3.0,
         _ => return false,
     };
+    // The middle of a stud is 2 LDU above its clutch plane
+    let span = |c: &InternalConnector| match c.kind {
+        Stud => (c.pos + 2.0 * c.axis, 2.0),
+        _ => (c.pos, c.half_len),
+    };
+    let ((pos, half_len), (hole_pos, hole_half_len)) = (span(shaft), span(hole));
     if shaft.part_index == hole.part_index || shaft.axis.dot(hole.axis).abs() < 0.99 {
         return false;
     }
-    let d = hole.pos - pos;
+    let d = hole_pos - pos;
     let along = d.dot(shaft.axis);
-    let shared = (half_len + hole.half_len - along.abs())
-        .min(2.0 * half_len)
-        .min(2.0 * hole.half_len);
+    let shared =
+        (half_len + hole_half_len - along.abs()).min(2.0 * half_len).min(2.0 * hole_half_len);
     shared >= deep && (d - along * shaft.axis).length_squared() <= 1.5 * 1.5
 }
 
-/// The stud points into the part from below, at the height of its bottom face, and something solid
-/// is close enough to grip it.
+/// The center of the ball is on the axis of the socket, turned any way.
+fn ball_in_socket(ball: &InternalConnector, socket: &InternalConnector) -> bool {
+    let d = ball.pos - socket.pos;
+    let along = d.dot(socket.axis);
+    ball.part_index != socket.part_index
+        && along.abs() <= socket.half_len + 0.5
+        && (d - along * socket.axis).length_squared() <= 1.5 * 1.5
+}
+
+/// The two halves of a click hinge share their center and their axis.
+fn hinge_halves_meet(a: &InternalConnector, b: &InternalConnector) -> bool {
+    a.part_index != b.part_index
+        && a.pos.distance_squared(b.pos) <= 1.5 * 1.5
+        && a.axis.dot(b.axis).abs() > 0.99
+}
+
+/// The stud points into the part from below, and what is solid close enough to grip it starts at the
+/// height of the stud's plate. The lowest point of the whole part does not count: many curved slopes
+/// have a step underneath.
 fn stud_under_part(stud: &InternalConnector, part: &PlacedBoxes) -> bool {
     let to_part = part.rot.transpose();
     if (to_part * stud.axis).y > -0.96 {
         return false;
     }
     let p = to_part * (stud.pos - part.pos);
-    let bottom = part.boxes.iter().map(|b| b.max().y).fold(f32::NEG_INFINITY, f32::max);
+    let around = part.boxes.iter().filter(|b| {
+        let (lo, hi) = (b.min(), b.max());
+        let (dx, dz) = (p.x.clamp(lo.x, hi.x) - p.x, p.z.clamp(lo.z, hi.z) - p.z);
+        dx * dx + dz * dz < 7.0 * 7.0
+    });
+    let bottom = around.map(|b| b.max().y).fold(f32::NEG_INFINITY, f32::max);
     (p.y - bottom).abs() < 0.6
-        && part.boxes.iter().any(|b| {
-            let (lo, hi) = (b.min(), b.max());
-            let (dx, dz) = (p.x.clamp(lo.x, hi.x) - p.x, p.z.clamp(lo.z, hi.z) - p.z);
-            hi.y > p.y - 3.0 && dx * dx + dz * dz < 7.0 * 7.0
-        })
 }

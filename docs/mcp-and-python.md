@@ -20,7 +20,7 @@ Supports `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools
 | `release_surface` | `surface_id` | Free a cached prepared surface handle |
 | `search_surface` | `points`, `normals` | One-shot 3D surface search (`anchors`, `query`, `cell`, `pad`) |
 | `search_outline` | `polygon` | 2D polygon silhouette search (`colors`, `top`, `shortlist`, `angle_step_deg`) |
-| `check_model` | `model_path` or `parts` | Static overlap + directional connector check on an `.ldr`/`.mpd` file or a list of placed parts (`tolerance_ldu=0.35`) |
+| `check_model` | `model_path` or `parts` | Overlaps, `joints` between parts, connected `groups` (one group: everything holds together) and open connectors of an `.ldr`/`.mpd` file or a list of placed parts (`tolerance_ldu=0.35`) |
 | `mirror_parts` | `parts` | The placed parts on the other side of `x = 0`, with the mirrored sister part where there is one, `null` where there is none |
 | `optimize_assembly` | `surfaces`, `parts` | Multi-part differentiable 6-DOF pose optimizer (`sockets`, `creases`, `clearances`, `config`) via Laminate `@grad` AD |
 
@@ -126,8 +126,9 @@ with Engine("parts.atlas", backend="auto", threads=4) as eng:
 
     # 3. Static collision & connector check
     report = eng.check_model("assembly.ldr", tolerance_ldu=0.35)
+    loose = report["groups"][1:]  # parts not joined to the largest group
     report["collisions"]     # idx_a, idx_b (line order in the file), min_overlap_ldu
-    report["joints"]         # [a, b] pairs held by a stud, pin or axle (not clips, balls, hinges)
+    report["joints"]         # [a, b] pairs held by a stud, pin, axle, bar, tow ball or click hinge
     report["open_sockets"]   # connectors nothing is attached to: kind, pos, axis, half_len
     report["missing_parts"]  # not in the atlas, so not checked
 

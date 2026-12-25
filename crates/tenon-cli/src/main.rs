@@ -740,7 +740,7 @@ fn run_mcp_server(atlas_path: &PathBuf, choice: BackendChoice) -> Result<()> {
                     },
                     {
                         "name": "check_model",
-                        "description": "Check a LEGO model for potential overlaps and directional clean-room connectors. Give either model_path (.ldr/.mpd) or parts ([{part_id, rot, pos}]).",
+                        "description": "Check a LEGO model: overlaps, joints (studs, pins, axles, bars, clips, tow balls, click hinges), the groups of parts they connect (one group = holds together) and open connectors. Give either model_path (.ldr/.mpd) or parts ([{part_id, rot, pos}]).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {

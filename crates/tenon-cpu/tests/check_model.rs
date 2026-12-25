@@ -212,3 +212,52 @@ fn test_mirror_image_of_a_part_without_a_mirror_plane() {
     assert_eq!(filter_candidates(&atlas, &query).unwrap().len(), 2);
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn test_bars_balls_hinges_and_connected_groups() {
+    let dir = std::env::temp_dir().join(format!("tenon-joints-{}", std::process::id()));
+    fs::create_dir_all(dir.join("parts")).unwrap();
+    let ends = |r| frame(r, 0.0, 0.0) + &frame(r, 0.0, 40.0);
+    let block = format!("0 Block\n0 BFC CERTIFY CCW\n{}{}", walls(10.0), ends(10.0));
+    // A block with one primitive that holds something, 30 LDU beside it
+    for (id, primitive) in [
+        ("9000", ""),
+        ("9001", "1 16 30 0 0 4 0 0 0 40 0 0 0 4 4-4cyli.dat"),
+        ("9002", "0 BFC INVERTNEXT\n1 16 30 0 0 4 0 0 0 8 0 0 0 4 5-16cylo.dat"),
+        ("9003", "1 16 30 0 0 8 0 0 0 8 0 0 0 8 8-8sphe.dat"),
+        ("9004", "1 16 30 0 0 1 0 0 0 1 0 0 0 1 joint8socket1.dat"),
+        ("9005", "1 16 30 0 0 1 0 0 0 1 0 0 0 1 clh3.dat"),
+        ("9006", "1 16 30 0 0 1 0 0 0 1 0 0 0 1 clh10.dat"),
+        ("9007", "1 16 0 0 0 1 0 0 0 1 0 0 0 1 stud.dat"),
+        // Its underside has a step: 8 LDU higher at x = 20
+        ("9008", "1 16 20 -8 0 1 0 0 0 1 0 0 0 1 9000.dat"),
+    ] {
+        fs::write(dir.join(format!("parts/{id}.dat")), format!("{block}{primitive}\n")).unwrap();
+    }
+    let path = dir.join("test.atlas");
+    build_atlas(&LDrawLibrary::open(&[&dir]).unwrap(), None, &path, &BuildConfig::default()).unwrap();
+    let atlas = Atlas::open(&path).unwrap();
+
+    // Turned half around Y, so that the two blocks end up on both sides of the joint
+    let facing = |id: &str, pos: [f32; 3]| PlacedPart {
+        rot: [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]],
+        pos,
+        ..at(id, 0.0)
+    };
+    for (a, b, pos, joined) in [
+        ("9001", "9002", [60.0, 20.0, 0.0], true), // bar in clip
+        ("9001", "9002", [60.0, 60.0, 0.0], false), // past its end
+        ("9001", "9002", [60.0, 20.0, 3.0], false), // beside it
+        ("9003", "9004", [60.0, 0.0, 0.0], true),
+        ("9003", "9004", [60.0, 0.0, 4.0], false),
+        ("9005", "9006", [60.0, 0.0, -6.0], true), // axes at z = -10 and at -6 - 4
+        ("9005", "9006", [60.0, 0.0, 0.0], false),
+        ("9008", "9007", [20.0, 32.0, 0.0], true), // stud under the step
+        ("9008", "9007", [20.0, 36.0, 0.0], false),
+    ] {
+        let r = check_model(&atlas, &[at("9000", -200.0), at(a, 0.0), facing(b, pos)], 0.35);
+        let groups = if joined { vec![vec![1, 2], vec![0]] } else { vec![vec![0], vec![1], vec![2]] };
+        assert_eq!((r.joints.len(), r.groups), (joined as usize, groups), "{a} {b} {pos:?}");
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}

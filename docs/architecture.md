@@ -26,13 +26,13 @@ All sections are 64-byte aligned for direct zero-copy `mmap` slicing (`bytemuck:
 | `coarse` | `SkinPoint` | **16 B** | 64 stratified skin points/part: `pos: [f32; 3]` + octahedral 2×16-bit `normal_oct: u32` |
 | `fine` | `SkinPoint` | **16 B** | 1024 stratified skin points/part |
 | `outlines` | `OutlineView` | 640 B | 3 orthographic views/part: `64×64` bitmask, centroid, PCA aspect ratio, 32 DC-normalized radial Fourier bins |
-| `connectors` | `ConnectorRecord` | 32 B | Local `pos`, unit `axis`, `kind` (`Stud`, `AntiStud`, `PinHole`, `AxleHole`, `Axle`, `Pin`), `half_len`: pins, axles and holes are segments around `pos`, studs and anti-studs points |
+| `connectors` | `ConnectorRecord` | 32 B | Local `pos`, unit `axis`, `kind` (`Stud`, `AntiStud`, `PinHole`, `AxleHole`, `Axle`, `Pin`, `Bar`, `BarHole` (clips as well), `Ball`, `BallSocket`, `Hinge` (half of a click hinge)), `half_len`: pins, axles and holes are segments around `pos`, studs and anti-studs points |
 | `boxes` | `SolidBox` | 12 B | Boxes inside the part's plastic, studs included, holes and hollows left empty (`solid.rs`), largest first, up to 4096 per part, in 1/32 LDU |
 | `color_ovf` | `u16` | 2 B | Overflow color IDs `>= 256` |
 
 Renamed parts (`~Moved to`), obsolete ones and subparts (`~`), aliases (`=`) and the positions of a moving part (`80028-f1`) are baked as **lookup only**: `check_model` finds them under their own ID, searches skip them. A printed or stickered part (`71711p01`, `3069bd01`) that is not in the atlas is looked up as the plain one, which has the same shape.
 
-`check_model` limits: about 45 parts have no closed interior in LDraw (chains, nets, strings) and never overlap; clips, bars, ball joints and hinges are not recognized as `joints`; overlaps shallower than about 1.5 LDU between round parts can be missed.
+`check_model` limits: about 45 parts have no closed interior in LDraw (chains, nets, strings) and never overlap; `joints` leave out tyres on rims, chain links, parts that slide on an axle, brick and plate hinges and big ball joints (radius 12.8 LDU); overlaps shallower than about 1.5 LDU between round parts can be missed.
 
 `Atlas::open()` validates every header offset, alignment, UTF-8 slice, record range, and finite bounding box before returning, and assigns a unique monotonic `Atlas::uid()` so GPU backends can safely cache device buffers across multiple atlases.
 

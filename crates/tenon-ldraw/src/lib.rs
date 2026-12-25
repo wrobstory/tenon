@@ -35,6 +35,14 @@ pub enum ConnectorKind {
     AxleHole = 3,
     Axle = 4,
     Pin = 5,
+    Bar = 6,
+    /// Holds a bar: a clip, or a hole of the same size. Not listed for hollow studs and pins.
+    BarHole = 7,
+    /// Tow ball (radius 8 LDU). The big ball joints of radius 12.8 are not recognized.
+    Ball = 8,
+    BallSocket = 9,
+    /// Turning point of one half of a click hinge, with the hinge axis.
+    Hinge = 10,
 }
 
 impl ConnectorKind {
@@ -46,6 +54,11 @@ impl ConnectorKind {
             3 => Some(Self::AxleHole),
             4 => Some(Self::Axle),
             5 => Some(Self::Pin),
+            6 => Some(Self::Bar),
+            7 => Some(Self::BarHole),
+            8 => Some(Self::Ball),
+            9 => Some(Self::BallSocket),
+            10 => Some(Self::Hinge),
             _ => None,
         }
     }
@@ -53,8 +66,9 @@ impl ConnectorKind {
 
 /// A connector extracted from LDraw primitive references inside a part.
 ///
-/// Pins, axles and their holes are segments: `pos` is the middle, `half_len` half the length. Studs
-/// and anti-studs are points (`half_len` 0) at the clutch plane.
+/// Pins, axles, bars, their holes and ball sockets are segments: `pos` is the middle, `half_len` half
+/// the length. Studs and anti-studs are points (`half_len` 0) at the clutch plane, balls and hinges
+/// points at their center.
 #[derive(Debug, Clone, Copy)]
 pub struct Connector {
     pub pos: Vec3,
@@ -408,7 +422,10 @@ impl LDrawLibrary {
                     // hole, not a shaft; mirroring alone does not turn it.
                     let inward = child_invert ^ (world_rot.determinant() < 0.0);
                     if !in_stud {
-                        observe_primitive(base, world_rot, world_pos, inward, out_conns, out_tubes);
+                        let parent = stack.last().map_or("", |n| n.rsplit('/').next().unwrap_or(n));
+                        observe_primitive(
+                            base, parent, world_rot, world_pos, inward, out_conns, out_tubes,
+                        );
                     }
 
                     // First check embedded blocks inside the current MPD-wrapped `.dat`, then library files.
@@ -730,14 +747,29 @@ fn is_pin_primitive(base: &str) -> bool {
         .is_some_and(|n| n.bytes().all(|c| c.is_ascii_digit()))
 }
 
-/// Unit cylinder scaled to the radius of a pin and its hole, at least 4 LDU long.
-fn is_pin_sized(rot: Mat3) -> bool {
-    let near = |v: Vec3, r: f32| (v.length() - r).abs() < 0.15;
-    near(rot.x_axis, 6.0) && near(rot.z_axis, 6.0) && rot.y_axis.length() >= 4.0
+/// How much of the full circle a cylinder primitive covers: `5-16cylo.dat` -> 0.3125.
+fn cylinder_share(base: &str) -> Option<f32> {
+    let (n, m) = base.strip_suffix("cyli.dat").or(base.strip_suffix("cylo.dat"))?.split_once('-')?;
+    Some(n.parse::<f32>().ok()? / m.parse::<f32>().ok()?)
 }
 
+/// Center of the hinge in the coordinates of a click hinge primitive; its axis is X.
+fn click_hinge_center(base: &str) -> Option<Vec3> {
+    let (y, z) = match base.strip_prefix("clh")?.strip_suffix(".dat")? {
+        "1" | "3" | "6" | "6c" | "6d" | "6u" | "15" => (0.0, -10.0),
+        "2" | "9" | "12" | "13" => (-7.0, 0.0),
+        "2c" | "8" => (0.0, -7.0),
+        "4" | "7" | "10" | "11" => (0.0, 4.0),
+        "5" | "14" => (0.0, 10.0),
+        _ => return None,
+    };
+    Some(Vec3::new(0.0, y, z))
+}
+
+/// `parent` is the file that uses the primitive `base`.
 fn observe_primitive(
     base: &str,
+    parent: &str,
     rot: Mat3,
     pos: Vec3,
     inward: bool,
@@ -757,18 +789,37 @@ fn observe_primitive(
         return;
     }
 
-    // Connector from y0 to y1 along the primitive's own Y axis
-    let mut segment = |kind: ConnectorKind, y0: f32, y1: f32| {
-        let half = rot * Vec3::Y * (0.5 * (y1 - y0));
+    if let Some(center) = click_hinge_center(base) {
+        out_conns.push(Connector {
+            pos: rot * center + pos,
+            axis: rot.x_axis.normalize_or_zero(),
+            kind: ConnectorKind::Hinge,
+            half_len: 0.0,
+        });
+        return;
+    }
+
+    let near = |v: Vec3, r: f32| (v.length() - r).abs() < 0.15;
+    let has_radius = |r: f32| near(rot.x_axis, r) && near(rot.z_axis, r);
+    if base == "8-8sphe.dat" && !inward && has_radius(8.0) && near(rot.y_axis, 8.0) {
+        out_conns.push(Connector { pos, axis: Vec3::Y, kind: ConnectorKind::Ball, half_len: 0.0 });
+        return;
+    }
+
+    // Connector between two points in the primitive's own coordinates
+    let mut line = |kind: ConnectorKind, from: Vec3, to: Vec3| {
+        let half = rot * (0.5 * (to - from));
         if half.length() > 0.5 {
             out_conns.push(Connector {
-                pos: pos + rot * Vec3::Y * (0.5 * (y0 + y1)),
+                pos: pos + rot * (0.5 * (from + to)),
                 axis: half.normalize(),
                 kind,
                 half_len: half.length(),
             });
         }
     };
+    let mut segment = |kind: ConnectorKind, y0: f32, y1: f32| line(kind, Vec3::Y * y0, Vec3::Y * y1);
+    let len = rot.y_axis.length();
 
     match base {
         // Underside tubes sit BETWEEN stud grid sites; record for lattice anti-stud inference!
@@ -786,8 +837,14 @@ fn observe_primitive(
         }
         "peghole.dat" => segment(ConnectorKind::PinHole, 0.0, 10.0),
         // Many holes and pins are drawn without `peghole` or `connect`, but always with this cylinder
-        "4-4cyli.dat" | "4-4cylo.dat" if is_pin_sized(rot) => {
+        "4-4cyli.dat" | "4-4cylo.dat" if has_radius(6.0) && len >= 4.0 => {
             segment(if inward { ConnectorKind::PinHole } else { ConnectorKind::Pin }, 0.0, 1.0)
+        }
+        "joint8socket1.dat" | "joint8socket2.dat" => segment(ConnectorKind::BallSocket, -1.0, 1.0),
+        // The two clips drawn with quarter cylinders, like many a rounded edge
+        "clip8.dat" => line(ConnectorKind::BarHole, Vec3::new(0.0, -6.0, -4.0), Vec3::new(0.0, -6.0, 4.0)),
+        "clip14.dat" => {
+            line(ConnectorKind::BarHole, Vec3::new(0.0, -4.0, -10.0), Vec3::new(0.0, 4.0, -10.0))
         }
         // Drawn as a shaft: a hole when inverted
         "axle.dat" | "axlehol8.dat" => {
@@ -804,6 +861,17 @@ fn observe_primitive(
         _ if base.starts_with("connectcollar") => segment(ConnectorKind::Pin, 0.0, 7.0),
         "connectslit1.dat" => segment(ConnectorKind::Pin, -9.0, 9.0),
         _ if is_pin_primitive(base) => segment(ConnectorKind::Pin, -20.0, 0.0),
+        // Bars, clips and holes for bars, and round sockets for tow balls have no primitive of their own
+        _ if !["stud", "connect", "confric"].iter().any(|p| parent.starts_with(p)) => {
+            let share = cylinder_share(base).unwrap_or(0.0);
+            if has_radius(4.0) && inward && share > 0.3 && len >= 3.0 {
+                segment(ConnectorKind::BarHole, 0.0, 1.0);
+            } else if has_radius(4.0) && !inward && share >= 0.75 && len >= 8.0 {
+                segment(ConnectorKind::Bar, 0.0, 1.0);
+            } else if has_radius(8.0) && inward && share > 0.3 && len >= 8.0 {
+                segment(ConnectorKind::BallSocket, 0.0, 1.0);
+            }
+        }
         _ => {}
     }
 }
@@ -917,9 +985,10 @@ fn dedup_connectors(conns: &mut Vec<Connector>) {
     for mut c in conns.drain(..) {
         if c.half_len == 0.0 {
             let same = |k: &Connector| {
+                let d = k.axis.dot(c.axis);
                 k.kind == c.kind
                     && k.pos.distance_squared(c.pos) < 2.25
-                    && k.axis.dot(c.axis) > 0.96
+                    && (d > 0.96 || c.kind == ConnectorKind::Hinge && d < -0.96)
             };
             if !kept.iter().any(same) {
                 kept.push(c);
