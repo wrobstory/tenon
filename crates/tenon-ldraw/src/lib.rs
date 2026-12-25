@@ -34,6 +34,7 @@ pub enum ConnectorKind {
     PinHole = 2,
     AxleHole = 3,
     Axle = 4,
+    Pin = 5,
 }
 
 impl ConnectorKind {
@@ -44,18 +45,22 @@ impl ConnectorKind {
             2 => Some(Self::PinHole),
             3 => Some(Self::AxleHole),
             4 => Some(Self::Axle),
+            5 => Some(Self::Pin),
             _ => None,
         }
     }
 }
 
 /// A connector extracted from LDraw primitive references inside a part.
+///
+/// Pins, axles and their holes are segments: `pos` is the middle, `half_len` half the length. Studs
+/// and anti-studs are points (`half_len` 0) at the clutch plane.
 #[derive(Debug, Clone, Copy)]
 pub struct Connector {
     pub pos: Vec3,
     pub axis: Vec3,
     pub kind: ConnectorKind,
-    pub radius: f32,
+    pub half_len: f32,
 }
 
 /// Resolved geometry and connectors for a single LDraw part.
@@ -392,12 +397,16 @@ impl LDrawLibrary {
 
                     let child_in_stud = in_stud || is_stud_primitive(base);
 
-                    // Clean-room connector & tube observation
-                    observe_primitive(base, world_rot, world_pos, out_conns, out_tubes);
-
                     let det_neg = rot.determinant() < 0.0;
                     let child_invert = parent_invert ^ invert_next ^ det_neg;
                     invert_next = false;
+
+                    // Clean-room connector & tube observation. A surface turned inside out is a
+                    // hole, not a shaft; mirroring alone does not turn it.
+                    let inward = child_invert ^ (world_rot.determinant() < 0.0);
+                    if !in_stud {
+                        observe_primitive(base, world_rot, world_pos, inward, out_conns, out_tubes);
+                    }
 
                     // First check embedded blocks inside the current MPD-wrapped `.dat`, then library files.
                     if current_file.blocks.contains_key(name) {
@@ -704,10 +713,24 @@ fn is_stud_primitive(base: &str) -> bool {
     ) || (base.starts_with("studp") && base.ends_with(".dat"))
 }
 
+/// `connect.dat`, `connect2.dat`, ..., `confric.dat`, ...: whole pins, not their collars or slits.
+fn is_pin_primitive(base: &str) -> bool {
+    base.strip_suffix(".dat")
+        .and_then(|b| b.strip_prefix("connect").or_else(|| b.strip_prefix("confric")))
+        .is_some_and(|n| n.bytes().all(|c| c.is_ascii_digit()))
+}
+
+/// Unit cylinder scaled to the radius of a pin and its hole, at least 4 LDU long.
+fn is_pin_sized(rot: Mat3) -> bool {
+    let near = |v: Vec3, r: f32| (v.length() - r).abs() < 0.15;
+    near(rot.x_axis, 6.0) && near(rot.z_axis, 6.0) && rot.y_axis.length() >= 4.0
+}
+
 fn observe_primitive(
     base: &str,
     rot: Mat3,
     pos: Vec3,
+    inward: bool,
     out_conns: &mut Vec<Connector>,
     out_tubes: &mut Vec<(Vec3, Vec3, bool)>,
 ) {
@@ -718,11 +741,24 @@ fn observe_primitive(
                 pos,
                 axis,
                 kind: ConnectorKind::Stud,
-                radius: 6.0,
+                half_len: 0.0,
             });
         }
         return;
     }
+
+    // Connector from y0 to y1 along the primitive's own Y axis
+    let mut segment = |kind: ConnectorKind, y0: f32, y1: f32| {
+        let half = rot * Vec3::Y * (0.5 * (y1 - y0));
+        if half.length() > 0.5 {
+            out_conns.push(Connector {
+                pos: pos + rot * Vec3::Y * (0.5 * (y0 + y1)),
+                axis: half.normalize(),
+                kind,
+                half_len: half.length(),
+            });
+        }
+    };
 
     match base {
         // Underside tubes sit BETWEEN stud grid sites; record for lattice anti-stud inference!
@@ -738,39 +774,26 @@ fn observe_primitive(
                 out_tubes.push((pos, axis, true));
             }
         }
-        "peghole.dat" | "connhole.dat" => {
-            let axis = (rot * Vec3::Y).normalize_or_zero();
-            if axis.length_squared() > 0.5 {
-                out_conns.push(Connector {
-                    pos,
-                    axis,
-                    kind: ConnectorKind::PinHole,
-                    radius: 6.1,
-                });
-            }
+        "peghole.dat" => segment(ConnectorKind::PinHole, 0.0, 10.0),
+        // Many holes and pins are drawn without `peghole` or `connect`, but always with this cylinder
+        "4-4cyli.dat" | "4-4cylo.dat" if is_pin_sized(rot) => {
+            segment(if inward { ConnectorKind::PinHole } else { ConnectorKind::Pin }, 0.0, 1.0)
         }
-        "axlehol4.dat" | "axlehol8.dat" | "axlehole.dat" => {
-            let axis = (rot * Vec3::Y).normalize_or_zero();
-            if axis.length_squared() > 0.5 {
-                out_conns.push(Connector {
-                    pos,
-                    axis,
-                    kind: ConnectorKind::AxleHole,
-                    radius: 6.0,
-                });
-            }
+        // Drawn as a shaft: a hole when inverted
+        "axle.dat" | "axlehol8.dat" => {
+            segment(if inward { ConnectorKind::AxleHole } else { ConnectorKind::Axle }, 0.0, 1.0)
         }
-        "axle.dat" => {
-            let axis = (rot * Vec3::Y).normalize_or_zero();
-            if axis.length_squared() > 0.5 {
-                out_conns.push(Connector {
-                    pos,
-                    axis,
-                    kind: ConnectorKind::Axle,
-                    radius: 6.0,
-                });
-            }
+        // Drawn as a hole
+        "axlehole.dat" | "axlehol4.dat" | "axlehol5.dat" | "axl2hole.dat" | "axl2hol8.dat"
+        | "axl3hole.dat" | "axl3hol8.dat" | "axl4hole.dat" | "axl5hol8.dat" => {
+            segment(ConnectorKind::AxleHole, 0.0, 1.0)
         }
+        "connect3.dat" | "connect4.dat" => segment(ConnectorKind::Pin, -10.0, 0.0),
+        "confric3.dat" => segment(ConnectorKind::Pin, -40.0, 0.0),
+        "connectcollar3.dat" | "connectcollar4.dat" => segment(ConnectorKind::Pin, 0.0, 10.0),
+        _ if base.starts_with("connectcollar") => segment(ConnectorKind::Pin, 0.0, 7.0),
+        "connectslit1.dat" => segment(ConnectorKind::Pin, -9.0, 9.0),
+        _ if is_pin_primitive(base) => segment(ConnectorKind::Pin, -20.0, 0.0),
         _ => {}
     }
 }
@@ -820,7 +843,7 @@ fn infer_antistud_receptors(
                             pos: p,
                             axis: Vec3::Y,
                             kind: ConnectorKind::AntiStud,
-                            radius: 6.0,
+                            half_len: 0.0,
                         });
                     }
                 }
@@ -845,7 +868,7 @@ fn infer_antistud_receptors(
                         pos: p,
                         axis: Vec3::Y,
                         kind: ConnectorKind::AntiStud,
-                        radius: 6.0,
+                        half_len: 0.0,
                     });
                 }
             }
@@ -869,23 +892,46 @@ fn infer_antistud_receptors(
                     pos: Vec3::new(s.x, bottom_y, s.z),
                     axis: Vec3::Y,
                     kind: ConnectorKind::AntiStud,
-                    radius: 6.0,
+                    half_len: 0.0,
                 });
             }
         }
     }
 }
 
+/// Drops repeated points and joins segments of one kind on the same line, over gaps of up to 4 LDU
+/// (the collar of a pin), so a hole drawn as two ends and a bore, or a pin drawn as two halves, is
+/// one connector.
 fn dedup_connectors(conns: &mut Vec<Connector>) {
     let mut kept: Vec<Connector> = Vec::with_capacity(conns.len());
-    'outer: for c in conns.drain(..) {
-        for k in &kept {
-            if k.kind == c.kind
-                && k.pos.distance_squared(c.pos) < 2.25
-                && k.axis.dot(c.axis) > 0.96
-            {
-                continue 'outer;
+    for mut c in conns.drain(..) {
+        if c.half_len == 0.0 {
+            let same = |k: &Connector| {
+                k.kind == c.kind
+                    && k.pos.distance_squared(c.pos) < 2.25
+                    && k.axis.dot(c.axis) > 0.96
+            };
+            if !kept.iter().any(same) {
+                kept.push(c);
             }
+            continue;
+        }
+        // Each join can bring the segment within reach of another one
+        while let Some(i) = kept.iter().position(|k| {
+            let d = k.pos - c.pos;
+            let along = d.dot(c.axis);
+            k.kind == c.kind
+                && k.half_len > 0.0
+                && k.axis.dot(c.axis).abs() > 0.999
+                && (d - along * c.axis).length() < 0.5
+                && along.abs() <= k.half_len + c.half_len + 4.1
+        }) {
+            let k = kept.swap_remove(i);
+            let along = (k.pos - c.pos).dot(c.axis);
+            let lo = (-c.half_len).min(along - k.half_len);
+            let hi = c.half_len.max(along + k.half_len);
+            c.pos += c.axis * (0.5 * (lo + hi));
+            c.half_len = 0.5 * (hi - lo);
         }
         kept.push(c);
     }

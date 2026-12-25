@@ -251,7 +251,8 @@ pub struct ConnectorRecord {
     pub pos: [f32; 3],
     pub kind: u32,
     pub axis: [f32; 3],
-    pub radius: f32,
+    /// Half the length of a pin, axle or hole around `pos`; 0 for studs and anti-studs.
+    pub half_len: f32,
 }
 
 const _: () = assert!(std::mem::size_of::<ConnectorRecord>() == 32);

@@ -50,6 +50,11 @@ fn test_overlaps_renamed_parts_and_missing_parts() {
     let ends = |ro, ri| frame(ro, ri, 0.0) + &frame(ro, ri, 40.0);
     write("9000", format!("0 Tube\n{}{}{}", walls(12.0), walls(8.0), ends(12.0, 8.0)));
     write("9001", format!("0 Bar\n{}{}", walls(8.0), ends(8.0, 0.0)));
+    // The same with the cylinders that mark a pin and a pin hole
+    let cyl = "1 16 0 0 0 6 0 0 0 40 0 0 0 6 4-4cyli.dat\n";
+    let hole = format!("0 BFC INVERTNEXT\n{cyl}");
+    write("9003", format!("0 Holder\n0 BFC CERTIFY CCW\n{}{}{hole}", walls(12.0), ends(12.0, 8.0)));
+    write("9004", format!("0 Pin\n0 BFC CERTIFY CCW\n{}{}{cyl}", walls(8.0), ends(8.0, 0.0)));
     write("9002", "0 ~Moved to 9000\n1 16 0 0 0 1 0 0 0 1 0 0 0 1 9000.dat\n".into());
     let path = dir.join("test.atlas");
     build_atlas(&LDrawLibrary::open(&[&dir]).unwrap(), None, &path, &BuildConfig::default()).unwrap();
@@ -68,9 +73,12 @@ fn test_overlaps_renamed_parts_and_missing_parts() {
     let r = check_model(&atlas, &[at("9000", 0.0), at("777", 0.0), at("777", 9.0)], 0.35);
     assert_eq!((r.parts_checked, r.missing_from_atlas), (1, 2));
     assert_eq!(r.missing_parts, ["777"]);
+    // Pin in hole, and next to it
+    let joints = |x| check_model(&atlas, &[at("9003", 0.0), at("9004", x)], 0.35).joints;
+    assert_eq!((joints(0.0), joints(30.0)), (vec![(0, 1)], vec![]));
     // Searches see each part once
     let q = SurfaceQuery { min_extent: 0.0, min_coarse_good: 0.0, ..Default::default() };
     let ids: Vec<&str> = filter_candidates(&atlas, &q).iter().map(|&i| atlas.part_id(i as usize)).collect();
-    assert_eq!(ids, ["9000", "9001"]);
+    assert_eq!(ids, ["9000", "9001", "9003", "9004"]);
     fs::remove_dir_all(&dir).unwrap();
 }

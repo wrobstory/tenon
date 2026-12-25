@@ -420,7 +420,7 @@ fn bake_part(
             pos: c.pos.to_array(),
             kind: c.kind as u32,
             axis: c.axis.to_array(),
-            radius: c.radius,
+            half_len: c.half_len,
         })
         .collect();
 

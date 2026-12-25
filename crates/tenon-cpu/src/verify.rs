@@ -29,6 +29,7 @@ pub struct WorldConnector {
     pub kind: ConnectorKind,
     pub pos: [f32; 3],
     pub axis: [f32; 3],
+    pub half_len: f32,
     pub mated: bool,
 }
 
@@ -45,6 +46,10 @@ pub struct ModelCheckReport {
     pub elapsed_ms: f64,
     pub collisions: Vec<CollisionPair>,
     pub open_sockets: Vec<WorldConnector>,
+    /// Pairs of parts held together by at least one stud, pin or axle. Clips, bars, ball joints and
+    /// hinges are not recognized yet, so a part missing here is not necessarily loose.
+    #[serde(default)]
+    pub joints: Vec<(usize, usize)>,
 }
 
 #[derive(Clone, Copy)]
@@ -140,6 +145,7 @@ struct InternalConnector {
     kind: ConnectorKind,
     pos: Vec3,
     axis: Vec3,
+    half_len: f32,
     mated: bool,
 }
 
@@ -188,6 +194,7 @@ pub fn check_model(atlas: &Atlas, model: &[PlacedPart], tolerance_ldu: f32) -> M
                 kind,
                 pos: wpos,
                 axis: waxis,
+                half_len: c.half_len,
                 mated: false,
             });
         }
@@ -238,7 +245,7 @@ pub fn check_model(atlas: &Atlas, model: &[PlacedPart], tolerance_ldu: f32) -> M
         cgrid.entry(key).or_default().push(i);
     }
 
-    let mut mated_pairs = 0usize;
+    let mut joints: Vec<(usize, usize)> = Vec::new();
     let n_conns = conns.len();
     for i in 0..n_conns {
         if conns[i].mated {
@@ -284,11 +291,56 @@ pub fn check_model(atlas: &Atlas, model: &[PlacedPart], tolerance_ldu: f32) -> M
         if let Some((_, j)) = best_j {
             conns[i].mated = true;
             conns[j].mated = true;
-            mated_pairs += 1;
+            joints.push((conns[i].part_index, conns[j].part_index));
         }
     }
 
-    let mated_connectors = mated_pairs * 2;
+    // Pins and axles go through any number of holes. Every shaft against every hole:
+    // ponytail: quadratic, fine for 5,000 parts; use a grid if models get much bigger
+    use ConnectorKind::{Axle, AxleHole, Pin, PinHole, Stud};
+    let holes: Vec<usize> =
+        (0..n_conns).filter(|&i| matches!(conns[i].kind, AxleHole | PinHole)).collect();
+    let shafts: Vec<usize> =
+        (0..n_conns).filter(|&i| matches!(conns[i].kind, Pin | Axle | Stud)).collect();
+    let fits: Vec<(usize, usize)> = shafts
+        .par_iter()
+        .flat_map_iter(|&i| {
+            let conns = &conns;
+            let holes = holes.iter().copied();
+            holes.filter(move |&j| shaft_in_hole(&conns[i], &conns[j])).map(move |j| (i, j))
+        })
+        .collect();
+    for (i, j) in fits {
+        conns[i].mated = true;
+        conns[j].mated = true;
+        joints.push((conns[i].part_index, conns[j].part_index));
+    }
+    // Tiles, slopes and small plates have no tubes to infer anti-studs from: look at the solid
+    // around each stud that is still open
+    let mut open_studs: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+    for (i, c) in conns.iter().enumerate() {
+        if c.kind == Stud && !c.mated {
+            open_studs.entry(c.part_index).or_default().push(i);
+        }
+    }
+    for &(i, j) in &near {
+        for (a, b) in [(i, j), (j, i)] {
+            let (a, b) = (&placed_boxes[a], &placed_boxes[b]);
+            for &s in open_studs.get(&a.index).into_iter().flatten() {
+                if stud_under_part(&conns[s], b) {
+                    conns[s].mated = true;
+                    joints.push((a.index, b.index));
+                }
+            }
+        }
+    }
+    for (a, b) in &mut joints {
+        (*a, *b) = ((*a).min(*b), (*a).max(*b));
+    }
+    joints.sort_unstable();
+    joints.dedup();
+
+    let mated_connectors = conns.iter().filter(|c| c.mated).count();
     let open_sockets: Vec<WorldConnector> = conns
         .into_iter()
         .filter(|c| !c.mated)
@@ -298,6 +350,7 @@ pub fn check_model(atlas: &Atlas, model: &[PlacedPart], tolerance_ldu: f32) -> M
             kind: c.kind,
             pos: c.pos.to_array(),
             axis: c.axis.to_array(),
+            half_len: c.half_len,
             mated: false,
         })
         .collect();
@@ -317,23 +370,58 @@ pub fn check_model(atlas: &Atlas, model: &[PlacedPart], tolerance_ldu: f32) -> M
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         collisions,
         open_sockets,
+        joints,
     }
 }
 
-/// Physical directional connector compatibility:
-/// - `Stud` (-Y) mates with `AntiStud` (+Y) or `PinHole` when axes are antiparallel (`dot < -0.96`)
-/// - `Axle` mates with `AxleHole` when axes are collinear (`|dot| > 0.96`)
-/// - Two empty `PinHole`s do NOT mate without a pin!
+/// A stud (-Y) sits in an anti-stud (+Y).
 #[inline]
 fn connectors_mate_physically(a: ConnectorKind, ax_a: Vec3, b: ConnectorKind, ax_b: Vec3) -> bool {
     use ConnectorKind::*;
     let d = ax_a.dot(ax_b);
     match (a, b) {
         (Stud, AntiStud) | (AntiStud, Stud) => d < -0.96,
-        (Stud, PinHole) | (PinHole, Stud) => d.abs() > 0.96,
-        (Axle, AxleHole) | (AxleHole, Axle) => d.abs() > 0.96,
         _ => false,
     }
+}
+
+/// A pin in a pin hole, or an axle in an axle or pin hole, on one line and at least 4 LDU deep.
+/// A stud fills the last 4 LDU of a pin hole.
+#[inline]
+fn shaft_in_hole(shaft: &InternalConnector, hole: &InternalConnector) -> bool {
+    use ConnectorKind::*;
+    // The middle of a stud is 2 LDU above its clutch plane
+    let (pos, half_len, deep) = match (shaft.kind, hole.kind) {
+        (Pin, PinHole) | (Axle, AxleHole) | (Axle, PinHole) => (shaft.pos, shaft.half_len, 4.0),
+        (Stud, PinHole) => (shaft.pos + 2.0 * shaft.axis, 2.0, 3.0),
+        _ => return false,
+    };
+    if shaft.part_index == hole.part_index || shaft.axis.dot(hole.axis).abs() < 0.99 {
+        return false;
+    }
+    let d = hole.pos - pos;
+    let along = d.dot(shaft.axis);
+    let shared = (half_len + hole.half_len - along.abs())
+        .min(2.0 * half_len)
+        .min(2.0 * hole.half_len);
+    shared >= deep && (d - along * shaft.axis).length_squared() <= 1.5 * 1.5
+}
+
+/// The stud points into the part from below, at the height of its bottom face, and something solid
+/// is close enough to grip it.
+fn stud_under_part(stud: &InternalConnector, part: &PlacedBoxes) -> bool {
+    let to_part = part.rot.transpose();
+    if (to_part * stud.axis).y > -0.96 {
+        return false;
+    }
+    let p = to_part * (stud.pos - part.pos);
+    let bottom = part.boxes.iter().map(|b| b.max().y).fold(f32::NEG_INFINITY, f32::max);
+    (p.y - bottom).abs() < 0.6
+        && part.boxes.iter().any(|b| {
+            let (lo, hi) = (b.min(), b.max());
+            let (dx, dz) = (p.x.clamp(lo.x, hi.x) - p.x, p.z.clamp(lo.z, hi.z) - p.z);
+            hi.y > p.y - 3.0 && dx * dx + dz * dz < 7.0 * 7.0
+        })
 }
 
 #[inline]

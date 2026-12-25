@@ -14,21 +14,25 @@ Tenon separates **offline catalog baking** (run once per LDraw library update) f
 
 ---
 
-## 2. Binary `parts.atlas` v2 Layout
+## 2. Binary `parts.atlas` v3 Layout
 
 All sections are 64-byte aligned for direct zero-copy `mmap` slicing (`bytemuck::Pod`) and Apple Metal unified-memory buffer sharing:
 
 | Section | Element Type | Size | Notes |
 |---|---|---:|---|
-| `AtlasHeader` | `AtlasHeader` | 144 B | Magic `TNAT`, version `2`, flags (`FLAG_HAS_COLORS`, `FLAG_LITTLE_ENDIAN`), offsets & lengths |
+| `AtlasHeader` | `AtlasHeader` | 144 B | Magic `TNAT`, version `3`, flags (`FLAG_HAS_COLORS`, `FLAG_LITTLE_ENDIAN`), offsets & lengths |
 | `parts` | `PartRecord` | 128 B | `color_bits: [u64; 4]`, `bbox_min/max`, `total_area`, `max_extent`, `mid_extent`, `axis_area`, `sym_flags`, table slices |
 | `strings` | UTF-8 bytes | var | Part IDs and descriptions (validated UTF-8 at `Atlas::open()`) |
 | `coarse` | `SkinPoint` | **16 B** | 64 stratified skin points/part: `pos: [f32; 3]` + octahedral 2×16-bit `normal_oct: u32` |
-| `fine` | `SkinPoint` | **16 B** | 256 stratified skin points/part |
+| `fine` | `SkinPoint` | **16 B** | 1024 stratified skin points/part |
 | `outlines` | `OutlineView` | 640 B | 3 orthographic views/part: `64×64` bitmask, centroid, PCA aspect ratio, 32 DC-normalized radial Fourier bins |
-| `connectors` | `ConnectorRecord` | 32 B | Local `pos`, unit `axis`, `kind` (`Stud`, `AntiStud`, `PinHole`, `AxleHole`, `Axle`), `radius` |
-| `boxes` | `LocalAabb` | 32 B | Stud-excluded octant-clipped collision AABBs (up to 8 per part) |
+| `connectors` | `ConnectorRecord` | 32 B | Local `pos`, unit `axis`, `kind` (`Stud`, `AntiStud`, `PinHole`, `AxleHole`, `Axle`, `Pin`), `half_len`: pins, axles and holes are segments around `pos`, studs and anti-studs points |
+| `boxes` | `SolidBox` | 12 B | Boxes inside the part's plastic, studs included, holes and hollows left empty (`solid.rs`), largest first, up to 4096 per part, in 1/32 LDU |
 | `color_ovf` | `u16` | 2 B | Overflow color IDs `>= 256` |
+
+Renamed parts (`~Moved to`) and, with `--include-all`, subparts are baked as **lookup only**: `check_model` finds them under their own ID, searches skip them.
+
+`check_model` limits: about 45 parts have no closed interior in LDraw (chains, nets, strings) and never overlap; clips, bars, ball joints and hinges are not recognized as `joints`; overlaps shallower than about 1.5 LDU between round parts can be missed.
 
 `Atlas::open()` validates every header offset, alignment, UTF-8 slice, record range, and finite bounding box before returning, and assigns a unique monotonic `Atlas::uid()` so GPU backends can safely cache device buffers across multiple atlases.
 
