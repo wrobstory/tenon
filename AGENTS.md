@@ -94,7 +94,7 @@ Full JSON schemas for every MCP tool and Python binding live in [`docs/mcp-and-p
    - Scoring MUST use exact integer sample counts multiplied once by `0.5 * pt_area`.
    - ICP refinement MUST NOT early-exit before reaching the final 9-LDU gate (`iter >= 9` of 12), MUST return the best-scoring pose of the descent rather than the last one, and MUST use `L2` translation norm clamping `<= 25.0` LDU.
    - Metal pipelines MUST compile with `MTLMathMode::Safe`, verify `threadExecutionWidth == 32`, and check `MTLCommandBuffer::status()`.
-3. **Atlas v2 safety (`tenon-atlas`)**:
+3. **Atlas safety (`tenon-atlas`)**:
    - Magic bytes are `TNAT`, version `2`, little-endian flag set.
    - `Atlas::open()` MUST validate every section offset, alignment, UTF-8 string span, point/connector/box index range, and finite bounds before returning.
    - `build_atlas` MUST publish atomically via sibling temp file + `sync_all()` + `fs::rename()` so active `mmap` readers never `SIGBUS`.
