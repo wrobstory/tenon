@@ -38,7 +38,7 @@ pub const FLAG_LITTLE_ENDIAN: u32 = 1 << 1;
 /// Header flag: parts without a mirror plane know which part is their mirror image, if there is one.
 pub const FLAG_HAS_MIRRORS: u32 = 1 << 2;
 
-/// `PartRecord::sym_flags` bit: renamed part or subpart. Found by its name, left out of searches.
+/// `PartRecord::sym_flags` bit: renamed part, subpart or very large part. Found by its name, left out of searches.
 pub const PART_LOOKUP_ONLY: u32 = 1 << 4;
 
 static NEXT_ATLAS_UID: AtomicU64 = AtomicU64::new(1);

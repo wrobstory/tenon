@@ -62,6 +62,7 @@ fn test_overlaps_renamed_parts_and_missing_parts() {
     let tube = fs::read_to_string(dir.join("parts/9000.dat")).unwrap();
     write("9005", tube.replace("0 Tube", "0 ~Tube (Obsolete)"));
     write("9006-f1", tube.replace("0 Tube", "0 Tube (Extended)"));
+    write("9007", format!("0 Slab\n{}{}", walls(400.0), frame(400.0, 0.0, 0.0) + &frame(400.0, 0.0, 40.0)));
     let path = dir.join("test.atlas");
     build_atlas(&LDrawLibrary::open(&[&dir]).unwrap(), None, &path, &BuildConfig::default()).unwrap();
     let atlas = Atlas::open(&path).unwrap();
@@ -91,8 +92,11 @@ fn test_overlaps_renamed_parts_and_missing_parts() {
     // Pin in hole, and next to it
     let joints = |x| check_model(&atlas, &[at("9003", 0.0), at("9004", x)], 0.35).joints;
     assert_eq!((joints(0.0), joints(30.0)), (vec![(0, 1)], vec![]));
+    // Parts too large for searches are checked as well
+    let r = check_model(&atlas, &[at("9007", 0.0), at("9001", 397.0)], 0.35);
+    assert_eq!((r.collision_count, r.missing_from_atlas), (1, 0));
     // Searches see each part once
-    let q = SurfaceQuery { min_extent: 0.0, min_coarse_good: 0.0, ..Default::default() };
+    let q = SurfaceQuery { min_extent: 0.0, max_extent: 1e4, min_coarse_good: 0.0, ..Default::default() };
     let ids = |q: &SurfaceQuery| -> Vec<&str> {
         filter_candidates(&atlas, q).unwrap().iter().map(|&i| atlas.part_id(i as usize)).collect()
     };

@@ -29,7 +29,7 @@ pub struct BuildConfig {
     pub canonical_ids_only: bool,
     /// Minimum bounding-box max extent in LDU to include.
     pub min_extent: f32,
-    /// Maximum bounding-box max extent in LDU to include.
+    /// Parts with a larger bounding-box max extent in LDU can be looked up, but not searched.
     pub max_extent: f32,
 }
 
@@ -107,8 +107,8 @@ pub fn build_atlas<P: AsRef<Path>>(
         .par_iter()
         .filter_map(|id| {
             // Renamed parts (`~Moved to 3023b`), `~`/`=`/`_` subparts and aliases, and the positions
-            // of a moving part (`-f1`) must not show up twice in searches, but models use them: bake
-            // them so that they can only be looked up by name.
+            // of a moving part (`-f1`) must not show up twice in searches, and very large parts not at
+            // all, but models use them: bake them so that they can only be looked up by name.
             let raw = lib.raw_title(id)?;
             let title = lib.description(id)?;
             let hidden = |t: &str| t.starts_with(['~', '=', '_']);
@@ -117,7 +117,7 @@ pub fn build_atlas<P: AsRef<Path>>(
             }
             let geom = lib.load_part(id)?;
             let mut part = bake_part(&geom, rebrickable, cfg, Arc::clone(&fft64))?;
-            if hidden(&raw) || id.contains('-') {
+            if hidden(&raw) || id.contains('-') || part.max_extent > cfg.max_extent {
                 part.desc = title;
                 part.sym_flags |= PART_LOOKUP_ONLY;
             }
@@ -384,7 +384,7 @@ fn bake_part(
     sorted_ext.sort_by(|a, b| a.total_cmp(b));
     let max_extent = sorted_ext[2];
     let mid_extent = sorted_ext[1];
-    if max_extent < cfg.min_extent || max_extent > cfg.max_extent {
+    if max_extent < cfg.min_extent {
         return None;
     }
 

@@ -48,7 +48,7 @@ flowchart LR
 
 ## Apple M5 Benchmarks
 
-Measured on Apple M5 (4 Performance + 6 Efficiency cores, 24 GB unified memory) against 3,913 searchable parts and 1,657 names that are only looked up (official and unofficial LDraw libraries, `bench/parts.atlas`, 161 MB) and parametric NSR500V motorcycle fairing surfaces (`bench/gen_nsr_surfaces.py`). Use Metal for searches: 1024 points per part and 12 refinement steps find better fits, and cost the CPU backends 2–5 s.
+Measured on Apple M5 (4 Performance + 6 Efficiency cores, 24 GB unified memory) against 3,913 searchable parts and 1,741 names that are only looked up (official and unofficial LDraw libraries, `bench/parts.atlas`, 165 MB) and parametric NSR500V motorcycle fairing surfaces (`bench/gen_nsr_surfaces.py`). Use Metal for searches: 1024 points per part and 12 refinement steps find better fits, and cost the CPU backends 2–5 s.
 
 | Workload | Legacy Python | Tenon CPU (4t) | **Tenon Metal (M5)** | Tenon Laminate (C99) | Top-25 Parity |
 |---|---:|---:|---:|---:|---|
