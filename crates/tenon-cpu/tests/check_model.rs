@@ -1,11 +1,12 @@
 //! `check_model` on a tiny library written by the test itself: a square tube, a bar that fits it, and
 //! the tube's old part number.
 
+use glam::{Mat3, Vec3};
 use std::fs;
 use tenon_atlas::builder::{BuildConfig, build_atlas};
 use tenon_atlas::Atlas;
-use tenon_core::{Anchor, ComputeBackend, SurfaceMatch, SurfaceQuery, filter_candidates, mirror_parts};
-use tenon_core::row_major_to_mat3;
+use tenon_core::{Anchor, ComputeBackend, StudGrid, SurfaceMatch, SurfaceQuery, filter_candidates, mirror_parts};
+use tenon_core::{mat3_to_row_major, row_major_to_mat3};
 use tenon_cpu::CpuBackend;
 use tenon_cpu::verify::{check_model, overlap_depths};
 use tenon_ldraw::{LDrawLibrary, PlacedPart};
@@ -150,6 +151,73 @@ fn test_search_keeps_clear_of_obstacles() {
     assert!(search_within(500.0, 5.0, Some(20.0)).matches.is_empty());
     // In the way everywhere
     assert!(search(0.0, 15.0).matches.is_empty());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn test_search_on_a_stud_grid() {
+    let dir = std::env::temp_dir().join(format!("tenon-grid-{}", std::process::id()));
+    fs::create_dir_all(dir.join("parts")).unwrap();
+    // A 60 x 60 x 40 block, its origin in the middle of the top
+    let text = format!("0 Block\n{}{}", walls(30.0), frame(30.0, 0.0, 0.0) + &frame(30.0, 0.0, 40.0));
+    fs::write(dir.join("parts/9000.dat"), text).unwrap();
+    let path = dir.join("test.atlas");
+    build_atlas(&LDrawLibrary::open(&[&dir]).unwrap(), None, &path, &BuildConfig::default()).unwrap();
+    let atlas = Atlas::open(&path).unwrap();
+
+    // Target: the top of a block on a tilted grid, moved by `off` from one of the grid's places
+    let tilt = Mat3::from_rotation_z(0.3) * Mat3::from_rotation_x(-0.5);
+    let origin = Vec3::new(5.0, 3.0, -7.0);
+    let backend = CpuBackend::new();
+    let search = |off: Vec3, query: SurfaceQuery| {
+        let place = Vec3::new(20.0, -24.0, 10.0) + off;
+        let points: Vec<[f32; 3]> = (0..441)
+            .map(|i| Vec3::new((i % 21) as f32 * 3.0 - 30.0, 0.0, (i / 21) as f32 * 3.0 - 30.0))
+            .map(|p| (tilt * (p + place) + origin).to_array())
+            .collect();
+        let surface =
+            backend.prepare_surface(&points, &vec![(tilt * -Vec3::Y).to_array(); 441], 4.0, 48.0).unwrap();
+        backend.search_surface(&atlas, surface.as_ref(), &query)
+    };
+    let grid = StudGrid { rot: mat3_to_row_major(tilt), origin: origin.to_array(), step: [10.0, 8.0, 10.0] };
+    let query = SurfaceQuery { grid: Some(grid), ..Default::default() };
+    // Middle of the hit's solid in the grid's frame; the block may be upside down
+    let middle = |m: &SurfaceMatch| {
+        let turn = tilt.transpose() * row_major_to_mat3(m.rot);
+        assert!(turn.to_cols_array().iter().all(|v| v.abs() < 1e-4 || (v.abs() - 1.0).abs() < 1e-4));
+        let on = tilt.transpose() * (Vec3::from_array(m.pos) - origin) / Vec3::new(10.0, 8.0, 10.0);
+        assert!((on - on.round()).abs().max_element() < 1e-3, "{on}");
+        tilt.transpose() * (row_major_to_mat3(m.rot) * Vec3::new(0.0, 20.0, 0.0) + Vec3::from_array(m.pos) - origin)
+    };
+    let exact = search(Vec3::ZERO, query.clone()).unwrap();
+    let at_place = middle(&exact.matches[0]);
+    assert!(at_place.abs_diff_eq(Vec3::new(20.0, -4.0, 10.0), 0.01), "{at_place}");
+    // A target between two places: the nearest one, not the best fit
+    let near = search(Vec3::new(4.0, 3.0, -4.0), query.clone()).unwrap();
+    assert!(middle(&near.matches[0]).abs_diff_eq(at_place, 0.01));
+    // A part in the way: another place on the grid, clear of it
+    let best = &exact.matches[0];
+    let pos = (Vec3::from_array(best.pos) + tilt * Vec3::new(50.0, 0.0, 0.0)).to_array();
+    let taken = PlacedPart { part_id: "9000".into(), color: 0, rot: best.rot, pos };
+    let beside = search(Vec3::ZERO, SurfaceQuery { obstacles: vec![taken.clone()], ..query.clone() }).unwrap();
+    let hit = &beside.matches[0];
+    middle(hit);
+    let hit = PlacedPart { part_id: "9000".into(), color: 0, rot: hit.rot, pos: hit.pos };
+    assert_eq!(check_model(&atlas, &[hit, taken], 0.35).collision_count, 0);
+    // Kept 5 LDU further left than the best place reaches
+    let right_end = |m: &SurfaceMatch| {
+        let skin = atlas.part_fine(0).iter().map(|p| row_major_to_mat3(m.rot) * Vec3::from_array(p.pos));
+        skin.map(|p| p.x + m.pos[0]).fold(f32::MIN, f32::max)
+    };
+    let x_max = right_end(best) - 5.0;
+    let within = [[None; 3], [Some(x_max), None, None]];
+    let bounded = search(Vec3::ZERO, SurfaceQuery { within, ..query.clone() }).unwrap();
+    middle(&bounded.matches[0]);
+    assert!(right_end(&bounded.matches[0]) <= x_max);
+    // Not with mirror symmetry, and not with a matrix that is no rotation
+    assert!(search(Vec3::ZERO, SurfaceQuery { symmetric: true, ..query.clone() }).is_err());
+    let flat = StudGrid { rot: [[0.0; 3]; 3], ..grid };
+    assert!(search(Vec3::ZERO, SurfaceQuery { grid: Some(flat), ..query }).is_err());
     fs::remove_dir_all(&dir).unwrap();
 }
 

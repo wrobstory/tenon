@@ -46,6 +46,7 @@ Tenon strictly follows standard **LDraw coordinates** throughout every API:
    - `mirrorable`: `true` for one of a left/right pair, so that `mirror_parts` can build the other side.
    - `obstacles`: parts already placed near the target (`[{"part_id", "rot", "pos"}]`). Hits that would overlap them move to the best clear spot within `max_shift` (15 LDU) or drop out, so do not filter hits with `check_model` afterwards. `max_overlap` (0) is the overlap depth you accept.
    - `within`: a box the hits must stay inside, e.g. `[[null, null, null], [-2, null, null]]` for the left side only. Hits move or drop out as with `obstacles`.
+   - `grid`: keep parts square to a stud grid (`{"rot", "origin", "step": [10, 8, 10]}`, its rotation, any place on it, and the distances between places), so that ordinary studs can hold them. Without it hits are turned freely. Searches the whole surface without `anchors`; nothing is moved by `max_shift`.
    - `part_ids`: pass an explicit whitelist to re-score or re-anchor a short list of favorite parts in `<1 ms`.
 4. **Match 2D profiles**: for flat plates, decals, windscreens, or side-view cutouts, call `search_outline` with a 2D polygon `[[u, v], ...]` in LDU.
 5. **Co-optimize coupled parts**: once you have 2–10 candidate parts from `search_prepared_surface`, call `optimize_assembly` with:

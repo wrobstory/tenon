@@ -152,7 +152,7 @@ class PreparedSurface:
         self._engine = engine
         self._handle = handle
 
-    def search(self, anchors: Sequence[dict], **query_overrides) -> dict:
+    def search(self, anchors: Sequence[dict] = (), **query_overrides) -> dict:
         with self._engine._lock:
             if not self._handle or not self._engine._handle:
                 raise RuntimeError("PreparedSurface or Engine has been closed")

@@ -692,7 +692,7 @@ fn run_mcp_server(atlas_path: &PathBuf, choice: BackendChoice) -> Result<()> {
                     },
                     {
                         "name": "search_prepared_surface",
-                        "description": "Search catalog parts against a previously prepared surface_id (zero grid rebuild/upload). query.obstacles: parts already placed ([{part_id, rot, pos}]) that hits must keep clear of. query.within: [[min x, y, z], [max x, y, z]] in LDU that hits must stay inside, null for no limit. query.mirrorable: only parts with a mirror image. query.desc and query.exclude_desc: case-insensitive regular expressions on the part description, e.g. \"technic panel|slope.*curved\" and \"sticker|cardboard|cloth\".",
+                        "description": "Search catalog parts against a previously prepared surface_id (zero grid rebuild/upload). query.obstacles: parts already placed ([{part_id, rot, pos}]) that hits must keep clear of. query.within: [[min x, y, z], [max x, y, z]] in LDU that hits must stay inside, null for no limit. query.mirrorable: only parts with a mirror image. query.grid: {rot, origin, step} of a stud grid to keep parts square to, instead of turning them freely; needs no anchors. query.desc and query.exclude_desc: case-insensitive regular expressions on the part description, e.g. \"technic panel|slope.*curved\" and \"sticker|cardboard|cloth\".",
                         "inputSchema": {
                             "type": "object",
                             "properties": {

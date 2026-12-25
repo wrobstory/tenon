@@ -9,7 +9,7 @@ Tenon separates **offline catalog baking** (run once per LDraw library update) f
    - Triangles originating inside `stud*.dat` primitives are tagged `is_stud = true` so collision decomposition excludes studs while keeping solid brick bodies intact.
    - Clean-room connectors are inferred strictly from open LDraw primitives: `stud`/`stud2` (`Stud`, `-Y`), `stud4`/`stud4a`/`stud3` bottom tubes projected onto the 20-LDU stud lattice + 1×1 hollow undersides (`AntiStud`, `+Y`), `peghole`/`connhole` (`PinHole`), `axlehol*` (`AxleHole`), and `axle.dat` (`Axle`).
 2. **`tenon-atlas`** bakes all qualifying parts into a single 64-byte-aligned binary file (`parts.atlas` v2, magic `TNAT`), published atomically via sibling temp file + `sync_all()` + `rename()`.
-3. **`tenon-core`** provides the shared `SurfaceGrid` (3-pass separable Felzenszwalb-Huttenlocher Euclidean Distance Transform), rotation-coset deduplication, and the `ComputeBackend` trait.
+3. **`tenon-core`** provides the shared `SurfaceGrid` (3-pass separable Felzenszwalb-Huttenlocher Euclidean Distance Transform), rotation-coset deduplication, and the `ComputeBackend` trait. With `query.grid`, `on_grid.rs` tries the places on a stud grid instead: rough scores from the backend's `score_coarse`, exact ones on the CPU, no refinement.
 4. **Backends (`tenon-metal`, `tenon-cpu`, `tenon-laminate`)** execute coarse screening and fine refinement over the exact same `CoarsePoseTask` and `RefineTask` structs.
 
 ---

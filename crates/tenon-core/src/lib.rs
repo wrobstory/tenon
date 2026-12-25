@@ -2,9 +2,11 @@
 //! `SurfaceGrid` with compact 16B sites, exact `round_ties_even` CPU/Metal parity,
 //! and shared task/result structs.
 
+pub mod on_grid;
 pub mod overlap;
 
 use anyhow::{Result, bail};
+pub use on_grid::StudGrid;
 use overlap::{DEFAULT_TOLERANCE_LDU, ObstacleGrid, PlacedSolid};
 use tenon_atlas::{Atlas, PartRecord, SkinPoint, decode_oct_normal, encode_oct_normal};
 use tenon_ldraw::PlacedPart;
@@ -268,6 +270,9 @@ pub struct SurfaceQuery {
     pub exclude_desc_terms: Vec<String>,
     /// Only parts whose mirror image exists, so that the other side can be built as well.
     pub mirrorable: bool,
+    /// Keep every part square to this stud grid, at the best place on it, instead of turning it freely to
+    /// fit the surface. Searches the whole surface: anchors are not used, and nothing is moved by `max_shift`.
+    pub grid: Option<StudGrid>,
     /// Parts already in the model. Hits that overlap them (as `check_model` sees it) are moved to the
     /// best-scoring clear spot nearby, or dropped.
     pub obstacles: Vec<PlacedPart>,
@@ -331,6 +336,7 @@ impl Default for SurfaceQuery {
             .map(String::from)
             .collect(),
             mirrorable: false,
+            grid: None,
             obstacles: Vec::new(),
             within: Default::default(),
             max_overlap: 0.0,
@@ -341,7 +347,12 @@ impl Default for SurfaceQuery {
 
 impl SurfaceQuery {
     pub fn validate(&self) -> Result<()> {
-        if self.anchors.is_empty() {
+        if let Some(g) = &self.grid {
+            g.validate()?;
+            if self.symmetric {
+                bail!("symmetric=true cannot be combined with a grid");
+            }
+        } else if self.anchors.is_empty() {
             bail!("query requires at least one anchor");
         }
         for a in &self.anchors {
@@ -1331,6 +1342,9 @@ pub trait ComputeBackend: Send + Sync {
             let anchors = query.anchors.iter().map(Anchor::on_mirror_plane).collect::<Result<_>>()?;
             query.to_mut().anchors = anchors;
         }
+        if query.grid.is_some() {
+            query.to_mut().max_shift = 0.0;
+        }
         let query = query.as_ref();
         if query.mirrorable && !atlas.has_mirrors() {
             bail!("this atlas does not know mirror images; rebuild it with `tenon build-atlas`");
@@ -1353,20 +1367,26 @@ pub trait ComputeBackend: Send + Sync {
         missing_obstacles.dedup();
 
         let t_coarse = std::time::Instant::now();
-        let (coarse_tasks, part_ranges) = build_coarse_tasks(atlas, &candidates, query);
-        let coarse_poses_tested = coarse_tasks.len();
-        let refine_tasks = if coarse_poses_tested > 0 {
-            let coarse_scores = self.score_coarse(atlas, surface, &coarse_tasks)?;
-            select_refine_tasks(atlas, &coarse_tasks, &part_ranges, &coarse_scores, query)
+        let mut refine_tasks = Vec::new();
+        let (coarse_poses_tested, mut results) = if let Some(on) = &query.grid {
+            on_grid::search(self, atlas, surface, &candidates, query, on)?
         } else {
-            Vec::new()
+            let (coarse_tasks, part_ranges) = build_coarse_tasks(atlas, &candidates, query);
+            if !coarse_tasks.is_empty() {
+                let coarse_scores = self.score_coarse(atlas, surface, &coarse_tasks)?;
+                refine_tasks =
+                    select_refine_tasks(atlas, &coarse_tasks, &part_ranges, &coarse_scores, query);
+            }
+            (coarse_tasks.len(), Vec::new())
         };
         let coarse_ms = t_coarse.elapsed().as_secs_f64() * 1000.0;
 
         let t_refine = std::time::Instant::now();
-        let refined_poses = refine_tasks.len();
+        if !refine_tasks.is_empty() {
+            results = self.refine_batch(atlas, surface, &refine_tasks, query.symmetric)?;
+        }
+        let refined_poses = results.len();
         let matches = if refined_poses > 0 {
-            let mut results = self.refine_batch(atlas, surface, &refine_tasks, query.symmetric)?;
             if !obstacles.is_empty() || query.within != [[None; 3]; 2] {
                 results = clear_of_obstacles(atlas, surface.grid(), &obstacles, &results, query);
             }

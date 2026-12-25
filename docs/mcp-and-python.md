@@ -48,6 +48,8 @@ Supports `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools
 
 Optional in `query`: `desc` and `exclude_desc` (case-insensitive regular expressions on the part description; without `desc`, a built-in list leaves out wheels, gears, doors and the like), `mirrorable` (only parts whose mirror image exists), `obstacles` (placed parts, `[{"part_id", "rot", "pos"}]`), `max_overlap` (accepted overlap depth, default 0), `within` (`[[min x, y, z], [max x, y, z]]` that hits must stay inside, `null` for no limit) and `max_shift` (how far a hit may move to get clear and inside, default 15). The overlap test is the one `check_model` uses.
 
+`grid` keeps every part square to a stud grid, so that ordinary studs can hold it: `{"rot": 3x3, "origin": [x, y, z], "step": [10, 8, 10]}` with the rotation of the grid, any place on it (such as the `rot` and `pos` of a brick) and the distances between places along its x, y and z. Every place on the surface is tried, so `anchors` are not needed; hits that overlap `obstacles` or leave `within` are replaced by the part's next best place instead of moved. A higher `refine_top_k` finds more and takes longer. Not with `symmetric`.
+
 ### Example `optimize_assembly` Arguments
 
 ```json
@@ -120,6 +122,9 @@ with Engine("parts.atlas", backend="auto", threads=4) as eng:
         white = [{"part_id": "5274", "rot": [[1, 0, 0], [0, 1, 0], [0, 0, 1]], "pos": [0, -540, -440]}]
         hits = surf.search(anchors, obstacles=white, max_overlap=1.0, max_shift=15.0)
         hits["report"]["missing_obstacles"]  # not in the atlas, so nothing was kept clear of them
+
+        # Only places on the stud grid of a brick that is already there
+        hits = surf.search(grid={"rot": brick_rot, "origin": brick_pos}, desc="panel|slope|wedge")
 
     # 2. 2D silhouette search
     outlines = eng.search_outline([[0, 0], [100, 0], [100, 40], [20, 40]], top=10)
