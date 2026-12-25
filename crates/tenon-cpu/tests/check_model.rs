@@ -62,6 +62,7 @@ fn test_overlaps_renamed_parts_and_missing_parts() {
     let tube = fs::read_to_string(dir.join("parts/9000.dat")).unwrap();
     write("9005", tube.replace("0 Tube", "0 ~Tube (Obsolete)"));
     write("9006-f1", tube.replace("0 Tube", "0 Tube (Extended)"));
+    write("9008", format!("0 ~Cloth\n{}", frame(12.0, 0.0, 0.0)));
     write("9007", format!("0 Slab\n{}{}", walls(400.0), frame(400.0, 0.0, 0.0) + &frame(400.0, 0.0, 40.0)));
     let path = dir.join("test.atlas");
     build_atlas(&LDrawLibrary::open(&[&dir]).unwrap(), None, &path, &BuildConfig::default()).unwrap();
@@ -89,6 +90,8 @@ fn test_overlaps_renamed_parts_and_missing_parts() {
     let r = check_model(&atlas, &[at("9000", 0.0), at("777", 0.0), at("777", 9.0)], 0.35);
     assert_eq!((r.parts_checked, r.missing_from_atlas), (1, 2));
     assert_eq!(r.missing_parts, ["777"]);
+    let r = check_model(&atlas, &[at("9000", 0.0), at("9008", 0.0)], 0.35);
+    assert_eq!((r.parts_checked, r.missing_parts), (1, vec!["9008".to_string()]));
     // Pin in hole, and next to it
     let joints = |x| check_model(&atlas, &[at("9003", 0.0), at("9004", x)], 0.35).joints;
     assert_eq!((joints(0.0), joints(30.0)), (vec![(0, 1)], vec![]));

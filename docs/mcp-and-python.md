@@ -121,7 +121,7 @@ with Engine("parts.atlas", backend="auto", threads=4) as eng:
         # Keep clear of parts that are already placed: hits move up to max_shift or drop out
         white = [{"part_id": "5274", "rot": [[1, 0, 0], [0, 1, 0], [0, 0, 1]], "pos": [0, -540, -440]}]
         hits = surf.search(anchors, obstacles=white, max_overlap=1.0, max_shift=15.0)
-        hits["report"]["missing_obstacles"]  # not in the atlas, so nothing was kept clear of them
+        hits["report"]["missing_obstacles"]  # not in the atlas, or without a solid (cloth): nothing was kept clear of them
 
         # Only places on the stud grid of a brick that is already there
         hits = surf.search(grid={"rot": brick_rot, "origin": brick_pos}, desc="panel|slope|wedge")
@@ -139,7 +139,7 @@ with Engine("parts.atlas", backend="auto", threads=4) as eng:
     report["collisions"]     # idx_a, idx_b (line order in the file), min_overlap_ldu
     report["joints"]         # [a, b] pairs held by a stud, pin, axle, bar, tow ball or click hinge
     report["open_sockets"]   # connectors nothing is attached to: kind, pos, axis, half_len
-    report["missing_parts"]  # not in the atlas, so not checked
+    report["missing_parts"]  # not in the atlas, or without a solid (cloth), so not checked
 
     # The same for parts in memory; NumPy arrays are fine for rot and pos
     report = eng.check_parts([{"part_id": "3001", "rot": np.eye(3), "pos": [0, 0, 0]}])

@@ -514,6 +514,12 @@ impl Atlas {
         self.id_index.get(&id).or_else(|| self.id_index.get(&plain_part_id(&id)?)).copied()
     }
 
+    /// Can this part be checked for overlaps? Not if it is missing, a sheet without thickness (cloth, sails),
+    /// or drawn with gaps in its surface.
+    pub fn has_solid(&self, part_id: &str) -> bool {
+        self.part_index(part_id).is_some_and(|i| !self.part_boxes(i).is_empty())
+    }
+
     #[inline]
     pub fn part_id(&self, idx: usize) -> &str {
         let p = &self.parts()[idx];

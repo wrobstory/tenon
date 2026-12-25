@@ -37,8 +37,9 @@ pub struct WorldConnector {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelCheckReport {
     pub parts_checked: usize,
+    /// Parts not checked for overlaps: not in the atlas, or without a solid (see [`Atlas::has_solid`]).
     pub missing_from_atlas: usize,
-    /// Names of the parts that could not be checked, each once.
+    /// Their names, each once.
     #[serde(default)]
     pub missing_parts: Vec<String>,
     pub collision_count: usize,
@@ -111,7 +112,7 @@ pub fn overlap_depths(
         .iter()
         .flatten()
         .chain(fixed)
-        .filter(|p| atlas.part_index(&p.part_id).is_none())
+        .filter(|p| !atlas.has_solid(&p.part_id))
         .map(|p| p.part_id.clone())
         .collect();
     missing_parts.sort_unstable();
@@ -162,6 +163,8 @@ pub fn check_model(atlas: &Atlas, model: &[PlacedPart], tolerance_ldu: f32) -> M
                 pos,
                 boxes,
             });
+        } else {
+            missing.push(placed.part_id.clone());
         }
 
         for c in atlas.part_connectors(aidx) {

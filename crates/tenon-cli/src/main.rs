@@ -385,7 +385,7 @@ fn main() -> Result<()> {
                     report.open_connectors
                 );
                 if !report.missing_parts.is_empty() {
-                    println!("  NOT CHECKED (not in atlas): {}", report.missing_parts.join(", "));
+                    println!("  NOT CHECKED (not in atlas, or no solid shape): {}", report.missing_parts.join(", "));
                 }
                 for c in report.collisions.iter().take(20) {
                     println!(

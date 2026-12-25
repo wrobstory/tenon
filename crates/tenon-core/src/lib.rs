@@ -503,7 +503,7 @@ pub struct SearchReport {
     pub refine_ms: f64,
     pub total_ms: f64,
     pub colors_evaluated: bool,
-    /// Obstacles that are not in the atlas, so nothing was kept clear of them.
+    /// Obstacles that are not in the atlas or have no solid there, so nothing was kept clear of them.
     #[serde(default)]
     pub missing_obstacles: Vec<String>,
     pub matches: Vec<SurfaceMatch>,
@@ -1451,7 +1451,7 @@ pub trait ComputeBackend: Send + Sync {
                 PlacedSolid::new(boxes, rot, pos, DEFAULT_TOLERANCE_LDU)
             })
             .collect();
-        let missing = query.obstacles.iter().filter(|o| atlas.part_index(&o.part_id).is_none());
+        let missing = query.obstacles.iter().filter(|o| !atlas.has_solid(&o.part_id));
         let mut missing_obstacles: Vec<String> = missing.map(|o| o.part_id.clone()).collect();
         missing_obstacles.sort_unstable();
         missing_obstacles.dedup();
