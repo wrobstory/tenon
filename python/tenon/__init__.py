@@ -171,8 +171,10 @@ class PreparedSurface:
         """How well placed parts lie on the surface where they are, each on its own; nothing is moved.
 
         Returns lists with one entry per part: `rms`, `mean` and `max` height of its skin above the
-        surface (LDU, of the points within `reach`), `near` (the share of its skin that is), and
-        `score`, `good` and `out` as in `search`. Thousands of poses per call.
+        surface (LDU, of the points within `reach`), `near` (the share of its skin that is), `covered`
+        (the share of the surface that the part covers, counting distances up to about `cover` LDU),
+        `tilt` (mean angle between the two there, degrees), and `score`, `good` and `out` as in
+        `search`. Thousands of poses per call.
         """
         with self._engine._lock:
             if not self._handle or not self._engine._handle:

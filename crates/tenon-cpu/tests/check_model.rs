@@ -365,4 +365,13 @@ fn test_score_poses() {
     close(&s.near, [1.0, 1.0, 1.0, 0.0, 0.0]);
     assert!(s.good[0] > 3000.0 && s.out[0] == 0.0 && s.good[1] == 0.0 && s.out[1] > 3000.0);
     assert_eq!(s.missing_parts, ["777"]);
+    // The sheet covers a quarter of the square and a little around it, at 10 LDU nearly nothing
+    assert!((0.28..0.38).contains(&s.covered[0]), "{:?}", s.covered);
+    assert!(s.covered[1..].iter().all(|&c| c < 0.02), "{:?}", s.covered);
+    // Turned by 30 degrees it covers less, and the angle shows
+    let (sin, cos) = 30f32.to_radians().sin_cos();
+    let turned = PlacedPart { rot: [[cos, -sin, 0.0], [sin, cos, 0.0], [0.0, 0.0, 1.0]], ..up(0.0) };
+    let t = score_poses(&atlas, surface.grid(), &PoseQuery { poses: vec![up(0.0), turned], ..Default::default() });
+    assert!(t.covered[1] < 0.6 * t.covered[0] && t.covered[1] > 0.05, "{:?}", t.covered);
+    assert!(t.tilt[0] < 1.0 && (t.tilt[1] - 30.0).abs() < 1.0, "{:?}", t.tilt);
 }

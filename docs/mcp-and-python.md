@@ -129,6 +129,9 @@ with Engine("parts.atlas", backend="auto", threads=4) as eng:
         # Your own list of poses, such as every place a hinge allows: how far is each off the surface?
         fit = surf.score_poses([{"part_id": "73642", "rot": r, "pos": p} for r, p in poses], reach=30.0)
         best = np.argmin(fit["rms"])  # also mean, max, near, score, good, out; one entry per pose
+        # The other way round: how much of the surface each one covers, and at what angle to it. A local
+        # search needs no more than this and `overlap_depths`: move, score 48 poses in 2 ms, keep the best
+        share, degrees = fit["covered"], fit["tilt"]
 
     # 2. 2D silhouette search
     outlines = eng.search_outline([[0, 0], [100, 0], [100, 40], [20, 40]], top=10)

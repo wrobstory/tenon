@@ -14,7 +14,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Vec3};
 use rayon::prelude::*;
 use regex::Regex;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 
@@ -824,6 +824,8 @@ pub struct PoseQuery {
     pub poses: Vec<PlacedPart>,
     /// Points of a part farther than this from the surface do not count for `rms`, `mean` and `max`, in LDU.
     pub reach: f32,
+    /// How close, in LDU, a point of the surface has to be to the part to count as `covered`.
+    pub cover: f32,
     /// As in [`SurfaceQuery`], for `score`, `good` and `out`.
     pub tol: f32,
     pub off: f32,
@@ -833,7 +835,7 @@ pub struct PoseQuery {
 impl Default for PoseQuery {
     fn default() -> Self {
         let SurfaceQuery { tol, off, out_penalty, .. } = SurfaceQuery::default();
-        Self { poses: Vec::new(), reach: 30.0, tol, off, out_penalty }
+        Self { poses: Vec::new(), reach: 30.0, cover: 5.0, tol, off, out_penalty }
     }
 }
 
@@ -850,6 +852,10 @@ pub struct PoseScores {
     pub max: Vec<f32>,
     /// How much of the part's skin is within `reach` of the surface, 0 to 1.
     pub near: Vec<f32>,
+    /// How much of the surface the part covers, 0 to 1: the mean of `exp(-(distance / cover)^2)` over its points.
+    pub covered: Vec<f32>,
+    /// Mean angle between the part's skin and the surface it covers, in degrees; 0 if it covers nothing.
+    pub tilt: Vec<f32>,
     /// Names of the parts that have no skin in the atlas, each once.
     pub missing_parts: Vec<String>,
 }
@@ -857,7 +863,36 @@ pub struct PoseScores {
 /// How well each placed part lies on the surface where it is, without moving it.
 pub fn score_poses(atlas: &Atlas, grid: &SurfaceGrid, query: &PoseQuery) -> PoseScores {
     let reach2 = query.reach * query.reach;
-    let rows: Vec<[f32; 7]> = query
+    // The skin of each part as a surface of its own, to find the point nearest to one of `grid`
+    let mut parts: Vec<usize> = query.poses.iter().filter_map(|p| atlas.part_index(&p.part_id)).collect();
+    parts.sort_unstable();
+    parts.dedup();
+    let skins: FxHashMap<usize, SurfaceGrid> = parts
+        .into_par_iter()
+        .filter_map(|i| {
+            let (pos, normals): (Vec<_>, Vec<_>) =
+                atlas.part_fine(i).iter().map(|q| (q.pos, q.normal().to_array())).unzip();
+            Some((i, SurfaceGrid::try_build(&pos, &normals, 4.0, 3.0 * query.cover).ok()?))
+        })
+        .collect();
+    let covered = |i: usize, rot: Mat3, pos: Vec3| {
+        let Some(skin) = skins.get(&i) else { return (0.0, 0.0) };
+        // No point of the skin is farther than about this from a sampled one; up to there it is taken as flat
+        let gap = 0.7 * atlas.parts()[i].fine_point_area().sqrt();
+        let to_part = rot.transpose();
+        let (mut sum, mut angles) = (0.0f32, 0.0f32);
+        for s in &grid.sites {
+            let (h, m2, n) = skin.sd(to_part * (Vec3::from_array(s.pos) - pos));
+            let aside = (m2.sqrt() - gap).max(0.0);
+            let w = (-(h * h + aside * aside) / (query.cover * query.cover)).exp();
+            // The nearest skin may be the back of a thin wall
+            let cos = (rot * n).dot(decode_oct_normal(s.normal_oct)).abs().min(1.0);
+            sum += w;
+            angles += w * cos.acos();
+        }
+        (sum / grid.sites.len() as f32, (angles / sum.max(1e-6)).to_degrees())
+    };
+    let rows: Vec<[f32; 9]> = query
         .poses
         .par_iter()
         .map(|p| {
@@ -867,6 +902,7 @@ pub fn score_poses(atlas: &Atlas, grid: &SurfaceGrid, query: &PoseQuery) -> Pose
             let area = idx.map_or(0.0, |i| atlas.parts()[i].fine_point_area());
             let (score, good, out) =
                 score_points_full(grid, skin, area, rot, pos, query.tol, query.off, query.out_penalty);
+            let (covered, tilt) = idx.map_or((0.0, 0.0), |i| covered(i, rot, pos));
             let (mut n, mut sum, mut sum2, mut max) = (0u32, 0.0f32, 0.0f32, f32::NEG_INFINITY);
             for q in skin {
                 let (h, m2, _) = grid.sd(rot * Vec3::from_array(q.pos) + pos);
@@ -878,10 +914,10 @@ pub fn score_poses(atlas: &Atlas, grid: &SurfaceGrid, query: &PoseQuery) -> Pose
                 }
             }
             if n == 0 {
-                return [score, good, out, query.reach, query.reach, query.reach, 0.0];
+                return [score, good, out, query.reach, query.reach, query.reach, 0.0, covered, tilt];
             }
             let k = n as f32;
-            [score, good, out, (sum2 / k).sqrt(), sum / k, max, k / skin.len() as f32]
+            [score, good, out, (sum2 / k).sqrt(), sum / k, max, k / skin.len() as f32, covered, tilt]
         })
         .collect();
     let list = |k: usize| rows.iter().map(|r| r[k]).collect();
@@ -898,6 +934,8 @@ pub fn score_poses(atlas: &Atlas, grid: &SurfaceGrid, query: &PoseQuery) -> Pose
         mean: list(4),
         max: list(5),
         near: list(6),
+        covered: list(7),
+        tilt: list(8),
         missing_parts,
     }
 }
