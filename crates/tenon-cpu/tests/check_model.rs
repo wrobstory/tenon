@@ -420,10 +420,12 @@ fn test_turned_axles() {
         let axle = PlacedPart { rot: [[cos, 0.0, sin], [0.0, 1.0, 0.0], [-sin, 0.0, cos]], ..at("9000", 0.0) };
         let r = check_model(&atlas, &[at(hole, 0.0), axle], 0.35);
         assert_eq!(r.joints, [(0, 1)]);
+        let apart = if hole == "9002" { 45.0 } else { 0.0 };
+        assert!(r.turned_axles.iter().all(|t| (t.holes_apart - apart).abs() < 0.1), "{:?}", r.turned_axles);
         r.turned_axles.iter().map(|t| (t.axle, t.hole, t.degrees.round())).collect::<Vec<_>>()
     };
     assert_eq!((check("9001", 0.0), check("9001", 90.0), check("9001", -5.0)), (vec![], vec![], vec![]));
     assert_eq!((check("9001", 30.0), check("9001", 110.0)), (vec![(1, 0, 30.0)], vec![(1, 0, 20.0)]));
-    // Whichever way the axle is turned, it fits one of the two holes at most
+    // Whichever way the axle is turned, it fits one of the two holes at most: `holes_apart`
     assert_eq!((check("9002", 0.0), check("9002", 45.0)), (vec![(1, 0, 45.0)], vec![(1, 0, 45.0)]));
 }
