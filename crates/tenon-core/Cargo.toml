@@ -11,5 +11,6 @@ tenon-ldraw.workspace = true
 bytemuck.workspace = true
 glam.workspace = true
 rayon.workspace = true
+regex.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true

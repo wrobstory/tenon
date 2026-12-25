@@ -46,7 +46,7 @@ Supports `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools
 }
 ```
 
-Optional in `query`: `mirrorable` (only parts whose mirror image exists), `obstacles` (placed parts, `[{"part_id", "rot", "pos"}]`), `max_overlap` (accepted overlap depth, default 0) and `max_shift` (how far a hit may move to get clear, default 15). The overlap test is the one `check_model` uses.
+Optional in `query`: `desc` and `exclude_desc` (case-insensitive regular expressions on the part description; without `desc`, a built-in list leaves out wheels, gears, doors and the like), `mirrorable` (only parts whose mirror image exists), `obstacles` (placed parts, `[{"part_id", "rot", "pos"}]`), `max_overlap` (accepted overlap depth, default 0) and `max_shift` (how far a hit may move to get clear, default 15). The overlap test is the one `check_model` uses.
 
 ### Example `optimize_assembly` Arguments
 

@@ -607,6 +607,7 @@ dependencies = [
  "bytemuck",
  "glam",
  "rayon",
+ "regex",
  "rustc-hash",
  "serde",
  "tenon-atlas",

@@ -687,7 +687,7 @@ fn run_mcp_server(atlas_path: &PathBuf, choice: BackendChoice) -> Result<()> {
                     },
                     {
                         "name": "search_prepared_surface",
-                        "description": "Search catalog parts against a previously prepared surface_id (zero grid rebuild/upload). query.obstacles: parts already placed ([{part_id, rot, pos}]) that hits must keep clear of. query.mirrorable: only parts with a mirror image.",
+                        "description": "Search catalog parts against a previously prepared surface_id (zero grid rebuild/upload). query.obstacles: parts already placed ([{part_id, rot, pos}]) that hits must keep clear of. query.mirrorable: only parts with a mirror image. query.desc and query.exclude_desc: case-insensitive regular expressions on the part description, e.g. \"technic panel|slope.*curved\" and \"sticker|cardboard|cloth\".",
                         "inputSchema": {
                             "type": "object",
                             "properties": {

@@ -11,6 +11,7 @@ use tenon_ldraw::PlacedPart;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Vec3};
 use rayon::prelude::*;
+use regex::Regex;
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use std::any::Any;
@@ -248,7 +249,13 @@ pub struct SurfaceQuery {
     pub out_penalty: f32,
     /// Optional explicit whitelist of part IDs (deduplicated; empty = search entire filtered catalog).
     pub part_ids: Vec<String>,
-    /// Case-sensitive substring exclusions on part description.
+    /// Only parts whose description matches this regular expression, in upper or lower case
+    /// (`"technic panel|slope.*curved"`; empty = all).
+    pub desc: String,
+    /// No parts whose description matches this one.
+    pub exclude_desc: String,
+    /// Case-sensitive substring exclusions on part description, by default parts that rarely make good
+    /// bodywork. Not used with `desc` or `part_ids`, which say what is wanted.
     pub exclude_desc_terms: Vec<String>,
     /// Only parts whose mirror image exists, so that the other side can be built as well.
     pub mirrorable: bool,
@@ -278,6 +285,8 @@ impl Default for SurfaceQuery {
             off: 7.0,
             out_penalty: 0.8,
             part_ids: Vec::new(),
+            desc: String::new(),
+            exclude_desc: String::new(),
             exclude_desc_terms: vec![
                 "Technic Gear",
                 "Wheel",
@@ -348,36 +357,33 @@ impl SurfaceQuery {
 
 /// Filter candidate part indices from an `Atlas` according to `SurfaceQuery`.
 /// Deduplicates `part_ids` and applies exact area lower bound (`0.5 * total_area >= min_coarse_good`).
-pub fn filter_candidates(atlas: &Atlas, query: &SurfaceQuery) -> Vec<u32> {
+pub fn filter_candidates(atlas: &Atlas, query: &SurfaceQuery) -> Result<Vec<u32>> {
     let parts = atlas.parts();
+    let regex = |re: &str| (!re.is_empty()).then(|| Regex::new(&format!("(?i){re}"))).transpose();
+    let (wanted, unwanted) = (regex(&query.desc)?, regex(&query.exclude_desc)?);
+    let left_out = |idx: usize, p: &PartRecord| {
+        query.symmetric && p.sym_mask() == 0
+            || query.mirrorable && atlas.mirror_image(idx).is_none()
+            || wanted.as_ref().is_some_and(|re| !re.is_match(atlas.part_desc(idx)))
+            || unwanted.as_ref().is_some_and(|re| re.is_match(atlas.part_desc(idx)))
+    };
 
     if !query.part_ids.is_empty() {
         let mut seen = FxHashSet::default();
         let mut out = Vec::with_capacity(query.part_ids.len());
         for id in &query.part_ids {
             if let Some(idx) = atlas.part_index(id) {
-                if seen.insert(idx) {
-                    let p = &parts[idx];
-                    if query.symmetric && p.sym_mask() == 0
-                        || query.mirrorable && atlas.mirror_image(idx).is_none()
-                    {
-                        continue;
-                    }
+                if seen.insert(idx) && !left_out(idx, &parts[idx]) {
                     out.push(idx as u32);
                 }
             }
         }
-        return out;
+        return Ok(out);
     }
 
     let mut out = Vec::with_capacity(parts.len() / 2);
     for (idx, p) in parts.iter().enumerate() {
         if p.is_lookup_only() || p.max_extent < query.min_extent || p.max_extent > query.max_extent
-        {
-            continue;
-        }
-        if query.symmetric && p.sym_mask() == 0
-            || query.mirrorable && atlas.mirror_image(idx).is_none()
         {
             continue;
         }
@@ -388,19 +394,18 @@ pub fn filter_candidates(atlas: &Atlas, query: &SurfaceQuery) -> Vec<u32> {
         if !atlas.part_matches_colors(idx, &query.colors) {
             continue;
         }
-        if !query.exclude_desc_terms.is_empty() {
+        if query.desc.is_empty() {
             let desc = atlas.part_desc(idx);
-            if query
-                .exclude_desc_terms
-                .iter()
-                .any(|term| desc.contains(term.as_str()))
-            {
+            if query.exclude_desc_terms.iter().any(|term| desc.contains(term.as_str())) {
                 continue;
             }
         }
+        if left_out(idx, p) {
+            continue;
+        }
         out.push(idx as u32);
     }
-    out
+    Ok(out)
 }
 
 /// Shared GPU/CPU task struct for Stage 1 coarse screening (80 bytes, 16-byte aligned).
@@ -1300,7 +1305,7 @@ pub trait ComputeBackend: Send + Sync {
         if query.mirrorable && !atlas.has_mirrors() {
             bail!("this atlas does not know mirror images; rebuild it with `tenon build-atlas`");
         }
-        let candidates = filter_candidates(atlas, query);
+        let candidates = filter_candidates(atlas, query)?;
         let mut missing_obstacles = Vec::new();
         let mut obstacles = Vec::with_capacity(query.obstacles.len());
         for o in &query.obstacles {

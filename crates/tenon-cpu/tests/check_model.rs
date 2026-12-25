@@ -92,8 +92,15 @@ fn test_overlaps_renamed_parts_and_missing_parts() {
     assert_eq!((joints(0.0), joints(30.0)), (vec![(0, 1)], vec![]));
     // Searches see each part once
     let q = SurfaceQuery { min_extent: 0.0, min_coarse_good: 0.0, ..Default::default() };
-    let ids: Vec<&str> = filter_candidates(&atlas, &q).iter().map(|&i| atlas.part_id(i as usize)).collect();
-    assert_eq!(ids, ["9000", "9001", "9003", "9004"]);
+    let ids = |q: &SurfaceQuery| -> Vec<&str> {
+        filter_candidates(&atlas, q).unwrap().iter().map(|&i| atlas.part_id(i as usize)).collect()
+    };
+    assert_eq!(ids(&q), ["9000", "9001", "9003", "9004"]);
+    // Chosen by description, in any case, also from a list of parts
+    let q = SurfaceQuery { desc: "tube|^b|PIN".into(), exclude_desc: "ube".into(), ..q };
+    assert_eq!(ids(&q), ["9001", "9004"]);
+    assert_eq!(ids(&SurfaceQuery { part_ids: vec!["9004".into(), "9003".into()], ..q.clone() }), ["9004"]);
+    assert!(filter_candidates(&atlas, &SurfaceQuery { desc: "(".into(), ..q }).is_err());
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -196,6 +203,6 @@ fn test_mirror_image_of_a_part_without_a_mirror_plane() {
         assert!(back.pos.iter().zip(part(from).pos).all(|(a, b)| (a - b).abs() < 0.01), "{:?}", back.pos);
     }
     let query = SurfaceQuery { min_extent: 0.0, min_coarse_good: 0.0, mirrorable: true, ..Default::default() };
-    assert_eq!(filter_candidates(&atlas, &query).len(), 2);
+    assert_eq!(filter_candidates(&atlas, &query).unwrap().len(), 2);
     fs::remove_dir_all(&dir).unwrap();
 }
