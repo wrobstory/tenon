@@ -120,8 +120,9 @@ fn test_search_keeps_clear_of_obstacles() {
         (0..441).map(|i| [(i % 21) as f32 * 3.0 - 30.0, 0.0, (i / 21) as f32 * 3.0 - 30.0]).collect();
     let backend = CpuBackend::new();
     let surface = backend.prepare_surface(&points, &vec![[0.0, -1.0, 0.0]; 441], 4.0, 48.0).unwrap();
-    let search = |obstacle_x: f32, max_shift: f32| {
+    let search_within = |obstacle_x: f32, max_shift: f32, x_max: Option<f32>| {
         let query = SurfaceQuery {
+            within: [[None; 3], [x_max, None, None]],
             anchors: vec![Anchor::from_normal([0.0; 3], [0.0, -1.0, 0.0]).unwrap()],
             obstacles: vec![at("9000", obstacle_x), at("777", 0.0)],
             max_shift,
@@ -129,6 +130,7 @@ fn test_search_keeps_clear_of_obstacles() {
         };
         backend.search_surface(&atlas, surface.as_ref(), &query).unwrap()
     };
+    let search = |obstacle_x: f32, max_shift: f32| search_within(obstacle_x, max_shift, None);
     let overlaps = |m: &SurfaceMatch, x: f32| {
         let hit = PlacedPart { part_id: m.part_id.clone(), color: 0, rot: m.rot, pos: m.pos };
         check_model(&atlas, &[hit, at("9000", x)], 0.35).collision_count
@@ -142,6 +144,10 @@ fn test_search_keeps_clear_of_obstacles() {
     assert!(moved.matches[0].score > 0.7 * free.matches[0].score);
     assert!(moved.matches[0].score < free.matches[0].score);
     assert!(search(48.0, 0.0).matches.iter().all(|m| overlaps(m, 48.0) == 0));
+    // The best pose reaches x = 30: moved to stay below 20, or left out if it may not move that far
+    let bounded = search_within(500.0, 15.0, Some(20.0));
+    assert!(bounded.matches[0].pos[0] <= -9.9, "{:?}", bounded.matches[0].pos);
+    assert!(search_within(500.0, 5.0, Some(20.0)).matches.is_empty());
     // In the way everywhere
     assert!(search(0.0, 15.0).matches.is_empty());
     fs::remove_dir_all(&dir).unwrap();

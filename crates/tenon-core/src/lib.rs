@@ -262,9 +262,12 @@ pub struct SurfaceQuery {
     /// Parts already in the model. Hits that overlap them (as `check_model` sees it) are moved to the
     /// best-scoring clear spot nearby, or dropped.
     pub obstacles: Vec<PlacedPart>,
+    /// Box the hits must stay inside, `[[x, y, z] min, [x, y, z] max]` in LDU, `None` for no limit.
+    /// Like obstacles, it moves hits or drops them.
+    pub within: [[Option<f32>; 3]; 2],
     /// Overlap with an obstacle that is still accepted, in LDU.
     pub max_overlap: f32,
-    /// How far a hit may be moved to get clear of the obstacles, in LDU. 0 only drops hits.
+    /// How far a hit may be moved to get clear of the obstacles and inside `within`, in LDU. 0 only drops hits.
     pub max_shift: f32,
 }
 
@@ -320,6 +323,7 @@ impl Default for SurfaceQuery {
             .collect(),
             mirrorable: false,
             obstacles: Vec::new(),
+            within: Default::default(),
             max_overlap: 0.0,
             max_shift: 15.0,
         }
@@ -1083,7 +1087,18 @@ fn clear_pose(
     let pos = Vec3::new(res.t_part[0], res.t_part[1], res.t_part[2]);
     let skin = atlas.part_fine(part_idx);
     let world: Vec<Vec3> = skin.iter().map(|p| rot * Vec3::from_array(p.pos) + pos).collect();
-    let looks_clear = |by: Vec3| !world.iter().any(|&p| inside.contains(p + by));
+    let [lo, hi] = query.within;
+    let lo = Vec3::from_array(lo.map(|v| v.unwrap_or(f32::NEG_INFINITY)));
+    let hi = Vec3::from_array(hi.map(|v| v.unwrap_or(f32::INFINITY)));
+    let (min, max) = world.iter().fold(
+        (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+        |(a, b), &p| (a.min(p), b.max(p)),
+    );
+    let looks_clear = |by: Vec3| {
+        (min + by).cmpge(lo).all()
+            && (max + by).cmple(hi).all()
+            && !world.iter().any(|&p| inside.contains(p + by))
+    };
 
     // The boxes have the last word, but are slow: only made for poses whose skin is clear
     let boxes = std::cell::OnceCell::new();
@@ -1337,7 +1352,7 @@ pub trait ComputeBackend: Send + Sync {
         let refined_poses = refine_tasks.len();
         let matches = if refined_poses > 0 {
             let mut results = self.refine_batch(atlas, surface, &refine_tasks, query.symmetric)?;
-            if !obstacles.is_empty() {
+            if !obstacles.is_empty() || query.within != [[None; 3]; 2] {
                 results = clear_of_obstacles(atlas, surface.grid(), &obstacles, &results, query);
             }
             collapse_refine_results(atlas, &results, query.top)
