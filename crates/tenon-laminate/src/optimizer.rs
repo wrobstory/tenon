@@ -4,7 +4,7 @@
 //! - One or more aerodynamic target surfaces (Charbonnier height + asymmetric fairing protrusion barrier + normal alignment)
 //! - Inter-part LEGO connector mating constraints (stud/antistud, pin/pinhole, axle/axlehole, or seam joints)
 //! - Target crease / mounting-point pulls
-//! - Soft inter-part clearance barriers (optional auto-generated from atlas collision boxes)
+//! - Soft inter-part clearance (chosen point pairs, or automatic from the atlas collision boxes)
 //!
 //! All derivatives are computed by the compiler-synthesized Laminate reverse-mode kernel
 //! `lam_tenon__assemblyEnergy__vjp` (verified against central finite differences to ~1e-11).
@@ -16,7 +16,7 @@ use crate::ffi::{
 };
 use anyhow::{Result, bail};
 use tenon_atlas::Atlas;
-use tenon_core::overlap::{DEFAULT_TOLERANCE_LDU, PlacedSolid};
+use tenon_core::overlap::{Contact, DEFAULT_TOLERANCE_LDU, PlacedSolid};
 use tenon_core::{SurfaceGrid, row_major_to_mat3};
 use tenon_cpu::score_points_full;
 use tenon_ldraw::PlacedPart;
@@ -149,15 +149,17 @@ pub struct AssemblyOptConfig {
     pub eval_off: f32,
     /// Protrusion penalty used for Tenon before/after evaluation (default 0.8).
     pub eval_out_penalty: f32,
-    /// Automatically add soft box-center clearance barriers between distinct parts (default false).
+    /// Keep the solids of the parts out of each other (default false). Parts that overlap are pushed
+    /// apart as a whole, preferably along their target surface, for up to `outer_iters` rounds more.
     pub auto_clearance: bool,
-    /// Clearance weight when `auto_clearance` is enabled (default 2.0).
+    /// Weight of `auto_clearance` for each two parts, times the missing distance squared (default 12.0).
+    /// Low values give way to sockets and to the surface.
     pub auto_clearance_weight: f64,
-    /// Fixed-obstacle SDF repulsion safety margin in LDU outside shrunk obstacle boxes (default 0.5).
+    /// Gap to keep to other parts and to obstacles in LDU (default 0.5).
     pub obstacle_margin: f64,
-    /// Fixed-obstacle SDF repulsion weight (default 12.0; active whenever `problem.obstacles` is non-empty).
+    /// The same weight for each part and fixed obstacle (default 12.0; needs `problem.obstacles`).
     pub obstacle_weight: f64,
-    /// Solid-box shrink tolerance for fixed obstacles (default 0.35 LDU).
+    /// How much all solid boxes are shrunk before they are compared (default 0.35 LDU).
     pub obstacle_tolerance_ldu: f32,
     /// Smooth Gaussian surface-coverage pull weight (default 0.0 = off; e.g. 200.0 pulls panels to maximize coverage).
     pub cover_weight: f64,
@@ -183,7 +185,7 @@ impl Default for AssemblyOptConfig {
             eval_off: 7.0,
             eval_out_penalty: 0.8,
             auto_clearance: false,
-            auto_clearance_weight: 2.0,
+            auto_clearance_weight: 12.0,
             obstacle_margin: 0.5,
             obstacle_weight: 12.0,
             obstacle_tolerance_ldu: DEFAULT_TOLERANCE_LDU,
@@ -431,7 +433,6 @@ pub fn optimize_assembly_with_grids_and_obstacles(
     let k = parts.len();
     let mut part_indices = Vec::with_capacity(k);
     let mut centers = Vec::with_capacity(k);
-    let mut part_half_diags = Vec::with_capacity(k);
     let mut initial_rt = Vec::with_capacity(k);
     let mut poses = Vec::with_capacity(k);
 
@@ -453,8 +454,6 @@ pub fn optimize_assembly_with_grids_and_obstacles(
             0.5 * (rec.bbox_min[1] + rec.bbox_max[1]) as f64,
             0.5 * (rec.bbox_min[2] + rec.bbox_max[2]) as f64,
         );
-        let half_diag = 0.5
-            * (Vec3::from_array(rec.bbox_max) - Vec3::from_array(rec.bbox_min)).length();
         let r_init = row_major_to_dmat3(spec.rotation);
         if !(r_init.x_axis.is_finite() && r_init.y_axis.is_finite() && r_init.z_axis.is_finite()) {
             bail!("part[{idx}] (`{}`) has non-finite rotation", spec.part_id);
@@ -479,7 +478,6 @@ pub fn optimize_assembly_with_grids_and_obstacles(
 
         part_indices.push(p_idx);
         centers.push(c_local);
-        part_half_diags.push(half_diag);
         initial_rt.push((r_init, t_init));
         poses.push(LamPose6 {
             rx: w.x,
@@ -590,41 +588,18 @@ pub fn optimize_assembly_with_grids_and_obstacles(
         })
         .collect();
 
+    let solid = |cur_poses: &[LamPose6], i: usize| -> Option<PlacedSolid> {
+        let (r, t_centered) = pose6_to_rt(cur_poses[i]);
+        PlacedSolid::new(
+            atlas.part_boxes(part_indices[i]),
+            dmat3_to_mat3(r),
+            (t_centered - r * centers[i]).as_vec3(),
+            cfg.obstacle_tolerance_ldu,
+        )
+    };
+
     let use_auto_clearance = cfg.auto_clearance && k > 1 && cfg.auto_clearance_weight > 0.0;
     let use_fixed_obstacles = !obstacle_solids.is_empty() && cfg.obstacle_weight > 0.0;
-
-    // Precompute compact local probe points (box corners + stratified skin) per part for
-    // fixed-obstacle AND inter-part `auto_clearance` solid-box SDF repulsion!
-    let part_obs_probes: Vec<Vec<Vec3>> = if use_fixed_obstacles || use_auto_clearance {
-        (0..k)
-            .map(|i| {
-                let p_idx = part_indices[i];
-                let c_f32 = centers[i].as_vec3();
-                let mut probes = Vec::new();
-                for b in atlas.part_boxes(p_idx).iter().take(24) {
-                    let lo = b.min();
-                    let hi = b.max();
-                    let mid = 0.5 * (lo + hi);
-                    probes.push(mid - c_f32);
-                    for cx in [lo.x, hi.x] {
-                        for cy in [lo.y, hi.y] {
-                            for cz in [lo.z, hi.z] {
-                                probes.push(Vec3::new(cx, cy, cz) - c_f32);
-                            }
-                        }
-                    }
-                }
-                let fine = atlas.part_fine(p_idx);
-                let step = (fine.len() / 128).max(1);
-                for sp in fine.iter().step_by(step) {
-                    probes.push(Vec3::from_array(sp.pos) - c_f32);
-                }
-                probes
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
 
     // Helper: gather nearest surface sites from SurfaceGrid (stratified to 256 pts/part for speed)
     let build_samples = |cur_poses: &[LamPose6], outer_iter: usize| -> Vec<LamSampleObs> {
@@ -715,110 +690,88 @@ pub fn optimize_assembly_with_grids_and_obstacles(
         obs
     };
 
-    // Helper: refresh active half-space repulsion planes from `PlacedSolid::signed_distance`
-    // for BOTH stationary `problem.obstacles` AND (when `config.auto_clearance` is true) every
-    // other moving/locked assembly part `j != i` (true solid-box repulsion with zero dead pairs!).
-    let build_obstacles = |cur_poses: &[LamPose6]| -> Vec<LamObstaclePush> {
+    // Helper: what keeps each part out of the fixed obstacles and (with `config.auto_clearance`) out
+    // of the other parts, as half-spaces for `obstacleEnergy`. Also tells whether any of them overlap.
+    let build_obstacles = |cur_poses: &[LamPose6], samples: &[LamSampleObs], round: usize| -> (Vec<LamObstaclePush>, bool) {
+        let (mut out, mut overlapping) = (Vec::new(), false);
         if !use_fixed_obstacles && !use_auto_clearance {
-            return Vec::new();
+            return (out, overlapping);
         }
-        let active_thresh = (cfg.obstacle_margin as f32) + 5.0;
-        let peer_solids: Vec<Option<PlacedSolid>> = if use_auto_clearance {
-            (0..k)
-                .map(|j| {
-                    let (rj, tj_c) = pose6_to_rt(cur_poses[j]);
-                    let tj = (tj_c - rj * centers[j]).as_vec3();
-                    PlacedSolid::new(
-                        atlas.part_boxes(part_indices[j]),
-                        dmat3_to_mat3(rj),
-                        tj,
-                        cfg.obstacle_tolerance_ldu,
-                    )
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        let mut out = Vec::new();
-        for i in 0..k {
-            if parts[i].locked {
-                continue;
+        let reach = cfg.obstacle_margin as f32 + 5.0;
+        let solids: Vec<Option<PlacedSolid>> = (0..k).map(|i| solid(cur_poses, i)).collect();
+        // Which way the surface of each part faces
+        let mut facing = vec![DMat3::ZERO; k];
+        for s in samples {
+            let n = DVec3::new(s.snx, s.sny, s.snz) * (s.weight / 256.0).sqrt();
+            facing[s.part_idx as usize] += DMat3::from_cols(n * n.x, n * n.y, n * n.z);
+        }
+        let mut keep_apart = |i: usize, j: Option<usize>, a: &PlacedSolid, b: &PlacedSolid, weight: f64| {
+            if !a.may_touch(b, reach) {
+                return;
             }
-            let (r_mat, t_centered) = pose6_to_rt(cur_poses[i]);
-            let r_f32 = dmat3_to_mat3(r_mat);
-            let t_f32 = t_centered.as_vec3();
-            // Rotation-invariant bounding sphere radius (exact half-diagonal of part bbox)
-            let rad = part_half_diags[i] + active_thresh + 2.0;
-            let pmin = t_f32 - Vec3::splat(rad);
-            let pmax = t_f32 + Vec3::splat(rad);
-            let aabb_near = |o: &PlacedSolid| {
-                o.min.x <= pmax.x
-                    && o.max.x >= pmin.x
-                    && o.min.y <= pmax.y
-                    && o.max.y >= pmin.y
-                    && o.min.z <= pmax.z
-                    && o.max.z >= pmin.z
+            let mut movers = vec![(i, 1.0)];
+            movers.extend(j.map(|j| (j, -1.0)));
+            movers.retain(|&(p, _)| !parts[p].locked);
+            // How readily a part moves along `n`: some 10 times more along its surface than off it, and
+            // twice that with every round, because the fit pulls a part that was lifted off back in.
+            // Two parts share the way accordingly.
+            let gives = |p: usize, n: DVec3| 1.0 / (0.1 * 0.5f64.powi(round as i32) + n.dot(facing[p] * n));
+            let give = |n: DVec3| movers.iter().map(|&(p, _)| gives(p, n)).sum::<f64>();
+            let way = a.way_out(b, |n| give(n.as_dvec3()).sqrt().recip() as f32);
+            let inside = way != Vec3::ZERO;
+            overlapping |= inside;
+            let contacts = if inside {
+                vec![Contact { point: Vec3::ZERO, normal: way.normalize(), dist: -way.length() }]
+            } else {
+                a.contacts(b, reach)
             };
-            let mut near_targets: Vec<(&PlacedSolid, f64)> = Vec::new();
-            if use_fixed_obstacles {
-                for obs in &obstacle_solids {
-                    if aabb_near(obs) {
-                        near_targets.push((obs, cfg.obstacle_weight));
+            for c in &contacts {
+                for &(p, side) in &movers {
+                    let n = c.normal.as_dvec3();
+                    // At most 8 LDU a round, or a long way out would tear any socket apart
+                    let need = (cfg.obstacle_margin - c.dist as f64).min(8.0) * gives(p, n) / give(n);
+                    let (r, t) = pose6_to_rt(cur_poses[p]);
+                    // Out of an overlap at the center, which does not turn the part
+                    let at = if inside { t } else { c.point.as_dvec3() };
+                    let l = r.transpose() * (at - t);
+                    let n = c.normal.as_dvec3() * side;
+                    // and just as far as needed: a second half-space stops it there
+                    let planes = [(n, need), (-n, -need)];
+                    for (n, margin) in planes.into_iter().take(if inside { 2 } else { 1 }) {
+                        out.push(LamObstaclePush {
+                            part_idx: p as i32,
+                            lx: l.x,
+                            ly: l.y,
+                            lz: l.z,
+                            px: at.x,
+                            py: at.y,
+                            pz: at.z,
+                            nx: n.x,
+                            ny: n.y,
+                            nz: n.z,
+                            margin,
+                            weight: weight / contacts.len() as f64,
+                        });
                     }
+                }
+            }
+        };
+        for (i, a) in solids.iter().enumerate() {
+            let Some(a) = a else { continue };
+            if use_fixed_obstacles && !parts[i].locked {
+                for b in &obstacle_solids {
+                    keep_apart(i, None, a, b, cfg.obstacle_weight);
                 }
             }
             if use_auto_clearance {
-                for (j, ps_opt) in peer_solids.iter().enumerate() {
-                    if j != i {
-                        if let Some(ps) = ps_opt.as_ref() {
-                            if aabb_near(ps) {
-                                near_targets.push((ps, cfg.auto_clearance_weight));
-                            }
-                        }
+                for (j, b) in solids.iter().enumerate().skip(i + 1) {
+                    if let Some(b) = b && !(parts[i].locked && parts[j].locked) {
+                        keep_apart(i, Some(j), a, b, cfg.auto_clearance_weight);
                     }
-                }
-            }
-            if near_targets.is_empty() {
-                continue;
-            }
-            for &lp in &part_obs_probes[i] {
-                let q = r_f32 * lp + t_f32;
-                let mut best_sd = active_thresh;
-                let mut best_n = Vec3::ZERO;
-                let mut best_w = 0.0f64;
-                for &(obs, w) in &near_targets {
-                    let d_aabb = (q - q.clamp(obs.min, obs.max)).length();
-                    if d_aabb >= best_sd {
-                        continue;
-                    }
-                    let (sd, n) = obs.signed_distance(q);
-                    if sd < best_sd && n.length_squared() > 0.5 {
-                        best_sd = sd;
-                        best_n = n;
-                        best_w = w;
-                    }
-                }
-                if best_sd < active_thresh && best_n.length_squared() > 0.5 {
-                    let plane_p = q - best_n * best_sd;
-                    out.push(LamObstaclePush {
-                        part_idx: i as i32,
-                        lx: lp.x as f64,
-                        ly: lp.y as f64,
-                        lz: lp.z as f64,
-                        px: plane_p.x as f64,
-                        py: plane_p.y as f64,
-                        pz: plane_p.z as f64,
-                        nx: best_n.x as f64,
-                        ny: best_n.y as f64,
-                        nz: best_n.z as f64,
-                        margin: cfg.obstacle_margin,
-                        weight: best_w,
-                    });
                 }
             }
         }
-        out
+        (out, overlapping)
     };
 
     // Helper: pair target surface sites with nearest local skin point for smooth coverage maximization
@@ -895,16 +848,7 @@ pub fn optimize_assembly_with_grids_and_obstacles(
         }
         let mut worst = 0.0f32;
         for i in 0..k {
-            let (r_opt, t_centered) = pose6_to_rt(cur_poses[i]);
-            let t_opt = (t_centered - r_opt * centers[i]).as_vec3();
-            let Some(ps) = PlacedSolid::new(
-                atlas.part_boxes(part_indices[i]),
-                dmat3_to_mat3(r_opt),
-                t_opt,
-                cfg.obstacle_tolerance_ldu,
-            ) else {
-                continue;
-            };
+            let Some(ps) = solid(cur_poses, i) else { continue };
             for obs in &obstacle_solids {
                 if ps.may_touch(obs, 0.0) {
                     worst = worst.max(ps.overlap(Vec3::ZERO, obs, f32::INFINITY));
@@ -1009,7 +953,7 @@ pub fn optimize_assembly_with_grids_and_obstacles(
     let mut vjp_evals = 0usize;
 
     let initial_samples = build_samples(&poses, 0);
-    let initial_obstacles = build_obstacles(&poses);
+    let (initial_obstacles, _) = build_obstacles(&poses, &initial_samples, 0);
     let initial_covers = build_covers(&poses);
     let initial_energy = call_assembly_energy(
         &poses,
@@ -1036,10 +980,16 @@ pub fn optimize_assembly_with_grids_and_obstacles(
     let mut last_samples = initial_samples;
     let mut last_obstacles = initial_obstacles;
     let mut last_covers = initial_covers;
-    for outer in 0..cfg.outer_iters {
+    let mut rounds = 0usize;
+    // Up to as many rounds again while parts overlap
+    for outer in 0..2 * cfg.outer_iters {
         if outer > 0 {
             last_samples = build_samples(&poses, outer);
-            last_obstacles = build_obstacles(&poses);
+            let overlapping;
+            (last_obstacles, overlapping) = build_obstacles(&poses, &last_samples, outer);
+            if outer >= cfg.outer_iters && !overlapping {
+                break;
+            }
             last_covers = build_covers(&poses);
             // Softly damp Adam momentum on re-association so the new correspondences settle smoothly
             for i in 0..k {
@@ -1048,6 +998,8 @@ pub fn optimize_assembly_with_grids_and_obstacles(
                 }
             }
         }
+
+        rounds += 1;
 
         let mut best_round_poses = poses.clone();
         let mut best_round_e = call_assembly_energy(
@@ -1080,7 +1032,7 @@ pub fn optimize_assembly_with_grids_and_obstacles(
             global_step += 1;
 
             // Smooth cosine step-size annealing from 1.0 -> 0.12
-            let frac = (global_step as f64) / total_steps;
+            let frac = ((global_step as f64) / total_steps).min(1.0);
             let anneal = 0.12 + 0.88 * 0.5 * (1.0 + (std::f64::consts::PI * frac).cos());
             let lr_r = cfg.lr_rot * anneal;
             let lr_t = cfg.lr_trans * anneal;
@@ -1154,7 +1106,7 @@ pub fn optimize_assembly_with_grids_and_obstacles(
     }
 
     let final_samples = build_samples(&poses, cfg.outer_iters);
-    let final_obstacles = build_obstacles(&poses);
+    let (final_obstacles, _) = build_obstacles(&poses, &final_samples, rounds);
     let final_covers = build_covers(&poses);
     let final_energy = call_assembly_energy(
         &poses,
@@ -1239,7 +1191,7 @@ pub fn optimize_assembly_with_grids_and_obstacles(
         after_max_obstacle_overlap_ldu,
         before_covered,
         after_covered,
-        outer_iters: cfg.outer_iters,
+        outer_iters: rounds,
         energy_evals,
         vjp_evals,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,

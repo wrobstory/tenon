@@ -86,7 +86,7 @@ Measured on an Apple M5 (4 Performance + 6 Efficiency cores, 24 GB unified memor
 | `free-connectors` (~1,300-part GP motorcycles) | **27–46 ms** | CPU (4t) | Corridor ray/OBB clearance check (~1,000 open connectors) |
 | `check-mobility` (~1,300-part GP motorcycles) | **0.26–2.0 s** | CPU (4t) | Exact pin elimination, leaf peeling, and BFS sparse Givens QR |
 | `build-atlas` (22,504 LDraw files → 5,241 parts) | **33.1 s** | CPU (8t) | One-time compile (299 ms file index; 173 MB v6 atlas) |
-| `optimize-assembly` (2 coupled fairings + clearance) | **130.3 ms** | Laminate C99 | 280 VJP evals; socket gap 7.04 → 0.67 LDU; `med_rel = 2.36e-11` |
+| `optimize-assembly` (2 coupled fairings + clearance) | **157.6 ms** | Laminate C99 | 560 VJP evals; socket gap 7.04 → 2.94 LDU (the joint holds the two parts inside each other, clearance pulls them apart); `med_rel = 2.36e-11` |
 
 ---
 
