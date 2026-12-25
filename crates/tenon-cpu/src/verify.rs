@@ -548,7 +548,7 @@ pub(crate) fn analyze_model(
             open_studs.entry(c.part_index).or_default().push(i);
         }
     }
-    let stud_hits: Vec<(usize, usize, usize)> = near
+    let mut stud_hits: Vec<(usize, f32, usize, usize)> = near
         .par_iter()
         .flat_map_iter(|&(i, j)| {
             let mut found = Vec::new();
@@ -561,15 +561,20 @@ pub(crate) fn analyze_model(
                 let bmax = b.solid.max + Vec3::splat(7.5);
                 for &s in studs {
                     let sp = conns[s].pos;
-                    if sp.cmpge(bmin).all() && sp.cmple(bmax).all() && stud_under_part(&conns[s], b) {
-                        found.push((s, a.index, b.index));
+                    if sp.cmpge(bmin).all()
+                        && sp.cmple(bmax).all()
+                        && let Some(off) = stud_under_part(&conns[s], b)
+                    {
+                        found.push((s, off, a.index, b.index));
                     }
                 }
             }
             found
         })
         .collect();
-    for (s, part_a, part_b) in stud_hits {
+    // A stud beside a part touches its wall, but it holds the part that covers it
+    stud_hits.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.3.cmp(&b.3)));
+    for (s, _, part_a, part_b) in stud_hits {
         if conns[s].mated {
             continue;
         }
@@ -823,14 +828,16 @@ fn tyre_on_rim(rim: &InternalConnector, tyre: &InternalConnector) -> bool {
 
 /// The stud points into the part from below, and solid plastic around it starts at the height of
 /// the stud's plate (restricted to the stud's vertical clutch window so adjacent lower lips on
-/// stepped slopes/overhangs do not mask the stepped underside).
-fn stud_under_part(stud: &InternalConnector, part: &PlacedBoxes) -> bool {
+/// stepped slopes/overhangs do not mask the stepped underside). Returns how far (squared) the middle
+/// of the stud is from being covered by the part.
+fn stud_under_part(stud: &InternalConnector, part: &PlacedBoxes) -> Option<f32> {
     let to_part = part.rot.transpose();
     if (to_part * stud.axis).y > -0.96 {
-        return false;
+        return None;
     }
     let p = to_part * (stud.pos - part.pos);
     let mut has_grip = false;
+    let mut off = f32::INFINITY;
     for b in part.boxes {
         let (lo, hi) = (b.min(), b.max());
         let (dx, dz) = (p.x.clamp(lo.x, hi.x) - p.x, p.z.clamp(lo.z, hi.z) - p.z);
@@ -838,11 +845,14 @@ fn stud_under_part(stud: &InternalConnector, part: &PlacedBoxes) -> bool {
         // If solid plastic passes straight down through the stud's core below the clutch plane,
         // the stud is embedded rather than seated under a stepped underside.
         if r2 < 4.5 * 4.5 && lo.y < p.y + 0.6 && hi.y > p.y + 0.6 {
-            return false;
+            return None;
+        }
+        if lo.y < p.y - 0.5 {
+            off = off.min(r2);
         }
         if r2 < 7.0 * 7.0 && lo.y < p.y - 0.5 && (p.y - hi.y).abs() < 0.6 {
             has_grip = true;
         }
     }
-    has_grip
+    has_grip.then_some(off)
 }

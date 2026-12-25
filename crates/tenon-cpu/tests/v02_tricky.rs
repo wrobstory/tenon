@@ -119,6 +119,13 @@ fn test_bugfixes_large_part_pose_cache_mirror_axles_and_overhang() {
         ),
     );
 
+    // 4. A solid stud, with two parts side by side: one covers its middle, the other only touches it
+    let stud_ref = "1 16 0 0 0 1 0 0 0 1 0 0 0 1 stud.dat\n";
+    let (plate, core) = (closed_box(-8.0, 8.0, 0.0, 8.0, -8.0, 8.0), closed_box(-4.0, 4.0, -4.0, 0.0, -4.0, 4.0));
+    write_part("9508", format!("0 Solid Stud Plate\n{plate}{core}{stud_ref}"));
+    write_part("9506", format!("0 Cap\n{}", closed_box(-4.9, 20.0, -8.0, 0.0, -10.0, 10.0)));
+    write_part("9507", format!("0 Wall\n{}", closed_box(-20.0, -5.0, -8.0, 0.0, -10.0, 10.0)));
+
     let atlas_path = dir.join("test.atlas");
     build_atlas(
         &LDrawLibrary::open(&[&dir]).unwrap(),
@@ -192,6 +199,14 @@ fn test_bugfixes_large_part_pose_cache_mirror_axles_and_overhang() {
     assert_eq!(ov_ok.collision_count, 0);
     let ov_jam = check_model(&atlas, &[at_pos("9504", [0.0, 0.0, 0.0]), at_pos("9505", [-2.0, -6.0, 0.0])], 0.35);
     assert_eq!(ov_jam.collision_count, 1);
+
+    // A stud holds the part above it and not the one whose wall it touches, listed in either order
+    let (stud, cap, wall) = (at_pos("9508", [0.0; 3]), at_pos("9506", [0.0; 3]), at_pos("9507", [0.0; 3]));
+    for model in [[stud.clone(), cap.clone(), wall.clone()], [wall, cap, stud]] {
+        let at = |id: &str| model.iter().position(|p| p.part_id == id).unwrap();
+        let held = (at("9508").min(at("9506")), at("9508").max(at("9506")));
+        assert_eq!(check_model(&atlas, &model, 0.35).joints, vec![held], "stud beside a wall");
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }
