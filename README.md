@@ -57,7 +57,7 @@ Measured on Apple M5 (4 Performance + 6 Efficiency cores, 24 GB unified memory) 
 | `under` (4,800 pts, 73.5k poses, 18.2k refined) | ~300,000 ms | 2,610 ms | **81 ms** | 3,132 ms | Metal 25/25 shared; Lam **25/25 exact** |
 | `screen` (7,840 pts, sym, 24.6k poses, 12.4k refined) | ~70,000 ms | 2,550 ms | **51 ms** | 2,556 ms | Metal 25/25 shared; Lam **25/25 exact** |
 | `search-outline` (2D polygon silhouette) | 601,000 ms | **7.77 ms** | — | — | Unclipped rotated IoU + Fourier shortlist |
-| `check` (LEGO 42130, 1,820 parts checked) | — | **131 ms** | — | — | SAT on solid boxes, 3,740 mated connectors |
+| `check` (LEGO 42130, 1,954 parts checked) | — | **142 ms** | — | — | SAT on solid boxes, 3,815 mated connectors |
 | `build-atlas` (12,946 LDraw files -> 5,570 parts) | — | **10–30 s** | — | — | Once per library; `mmap` + validate in under 1 ms |
 | `optimize-assembly` (2 coupled fairings + seam socket) | — | — | — | **115.4 ms** (280 VJP evals) | Socket gap `19.94 → 0.31 LDU`, `med_rel=2.09e-11` |
 
