@@ -5,7 +5,7 @@
 Tenon separates **offline catalog baking** (run once per LDraw library update) from **sub-10 ms runtime search, verification, and optimization**:
 
 1. **`tenon-ldraw`** recursively parses LDraw `.dat`/`.ldr`/`.mpd` files in parallel using a shared `RwLock<FxHashMap<PathBuf, Arc<ParsedFile>>>` parse cache so shared primitives (`stud.dat`, `box5.dat`, `4-4cyli.dat`) are parsed once instead of 100,000+ times.
-   - MPD parsing is strictly block-aware: preambles before the first `0 FILE` are discarded, `0 NOFILE` ends a block, and embedded `.dat` submodels expand cleanly.
+   - MPD parsing is strictly block-aware: preambles before the first `0 FILE` are discarded, `0 NOFILE` ends a block, and an embedded `.dat` is one part (`42130 - 60483.dat` is `60483`) unless it only places other parts.
    - Triangles originating inside `stud*.dat` primitives are tagged `is_stud = true` so collision decomposition excludes studs while keeping solid brick bodies intact.
    - Clean-room connectors are inferred strictly from open LDraw primitives: `stud`/`stud2` (`Stud`, `-Y`), `stud4`/`stud4a`/`stud3` bottom tubes projected onto the 20-LDU stud lattice + 1×1 hollow undersides (`AntiStud`, `+Y`), `peghole`/`connhole` (`PinHole`), `axlehol*` (`AxleHole`), and `axle.dat` (`Axle`).
 2. **`tenon-atlas`** bakes all qualifying parts into a single 64-byte-aligned binary file (`parts.atlas` v2, magic `TNAT`), published atomically via sibling temp file + `sync_all()` + `rename()`.

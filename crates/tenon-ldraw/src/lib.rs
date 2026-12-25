@@ -114,6 +114,8 @@ enum ParsedCmd {
 struct ParsedBlock {
     raw_title: String,
     bfc_certified: bool,
+    /// Says that it is a part or primitive (`0 !LDRAW_ORG Unofficial_Part ...`), or has polygons.
+    is_part: bool,
     cmds: Vec<ParsedCmd>,
 }
 
@@ -546,6 +548,7 @@ fn parse_ldraw_text(text: &str) -> ParsedFile {
             ParsedBlock {
                 raw_title: String::new(),
                 bfc_certified: false,
+                is_part: false,
                 cmds: Vec::new(),
             },
         );
@@ -569,6 +572,7 @@ fn parse_ldraw_text(text: &str) -> ParsedFile {
                 blocks.entry(name.clone()).or_insert_with(|| ParsedBlock {
                     raw_title: String::new(),
                     bfc_certified: false,
+                    is_part: false,
                     cmds: Vec::new(),
                 });
                 active = Some(name);
@@ -602,7 +606,10 @@ fn parse_ldraw_text(text: &str) -> ParsedFile {
                     }
                 }
                 if let Some(tok1) = toks.next() {
-                    if tok1.eq_ignore_ascii_case("BFC") {
+                    if tok1 == "!LDRAW_ORG" {
+                        let kind = toks.next().unwrap_or("").to_ascii_lowercase();
+                        block.is_part |= kind.ends_with("part") || kind.ends_with("primitive");
+                    } else if tok1.eq_ignore_ascii_case("BFC") {
                         for t in toks {
                             if t.eq_ignore_ascii_case("CERTIFY") {
                                 block.bfc_certified = true;
@@ -669,6 +676,7 @@ fn parse_ldraw_text(text: &str) -> ParsedFile {
                     parse_vec3(&vals[4..7]),
                     parse_vec3(&vals[7..10]),
                 ) {
+                    block.is_part = true;
                     block.cmds.push(ParsedCmd::Tri {
                         color: parse_color(vals[0]),
                         v0,
@@ -688,6 +696,7 @@ fn parse_ldraw_text(text: &str) -> ParsedFile {
                     parse_vec3(&vals[7..10]),
                     parse_vec3(&vals[10..13]),
                 ) {
+                    block.is_part = true;
                     block.cmds.push(ParsedCmd::Quad {
                         color: parse_color(vals[0]),
                         v0,
@@ -1134,23 +1143,27 @@ fn walk_model_parsed(
         let world_rot = parent_rot * *rot;
         let world_pos = parent_rot * *pos + parent_pos;
 
-        // Expand any embedded MPD submodel (including embedded `.dat` submodels!)
-        if parsed.blocks.contains_key(name) && !stack.iter().any(|s| s == name) {
+        // Expand embedded submodels, also ones called `.dat`, but not embedded parts
+        let block = parsed.blocks.get(name);
+        let embedded_part = name.ends_with(".dat") && block.is_some_and(|b| b.is_part);
+        if block.is_some() && !embedded_part && !stack.iter().any(|s| s == name) {
             stack.push(name.clone());
             walk_model_parsed(parsed, name, world_rot, world_pos, col, stack, out);
             stack.pop();
         } else {
-            let part_id = name
-                .rsplit('/')
-                .next()
-                .unwrap_or(name)
-                .trim_end_matches(".dat")
-                .to_string();
+            let mut part_id = name.rsplit('/').next().unwrap_or(name).trim_end_matches(".dat");
+            // Official models call the parts they carry `42130 - 60483.dat`
+            if let Some((set, id)) = part_id.split_once(" - ")
+                && embedded_part
+                && set.bytes().all(|c| c.is_ascii_digit() || c == b'-')
+            {
+                part_id = id;
+            }
             let c0 = world_rot.x_axis;
             let c1 = world_rot.y_axis;
             let c2 = world_rot.z_axis;
             out.push(PlacedPart {
-                part_id,
+                part_id: part_id.to_string(),
                 color: col,
                 rot: [[c0.x, c1.x, c2.x], [c0.y, c1.y, c2.y], [c0.z, c1.z, c2.z]],
                 pos: world_pos.to_array(),
@@ -1186,5 +1199,25 @@ mod tests {
         let m = load_model_str(mpd).unwrap();
         assert_eq!(m.len(), 2);
         assert_eq!(m[0].color, 4);
+    }
+
+    #[test]
+    fn test_mpd_embedded_part_is_one_part() {
+        let mpd = "\
+0 FILE 42130 - main.ldr
+1 4 0 0 0 1 0 0 0 1 0 0 0 1 42130 - 60483.dat
+1 4 0 0 20 1 0 0 0 1 0 0 0 1 hose.dat
+0 FILE 42130 - 60483.dat
+0 Technic Beam
+0 !LDRAW_ORG Unofficial_Part
+1 16 0 0 0 1 0 0 0 1 0 0 0 1 s/60483s01.dat
+1 16 0 0 0 1 0 0 0 1 0 0 0 1 4-4cyli.dat
+0 FILE hose.dat
+4 16 0 0 0 1 0 0 1 1 0 0 1 0
+4 16 0 0 1 1 0 1 1 1 1 0 1 1
+";
+        let ids: Vec<String> =
+            load_model_str(mpd).unwrap().into_iter().map(|p| p.part_id).collect();
+        assert_eq!(ids, ["60483", "hose"]);
     }
 }
