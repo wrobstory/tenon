@@ -1130,10 +1130,17 @@ fn clear_pose(
                 Some(s) => obstacles.iter().filter(|o| s.may_touch(o, query.max_shift)).collect(),
                 None => Vec::new(),
             };
-            (solid, near)
+            (solid, std::cell::RefCell::new(near))
         });
         solid.as_ref().is_none_or(|s| {
-            near.iter().all(|o| s.overlap(by, o, query.max_overlap) <= query.max_overlap)
+            let mut near = near.borrow_mut();
+            let blocks = |o: &&PlacedSolid| s.overlap(by, o, query.max_overlap) > query.max_overlap;
+            let blocker = near.iter().position(blocks);
+            // It is likely to block the next spot as well: test it first there
+            if let Some(i) = blocker {
+                near.swap(0, i);
+            }
+            blocker.is_none()
         })
     };
     if looks_clear(Vec3::ZERO) && is_clear(Vec3::ZERO) {

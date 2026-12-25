@@ -65,6 +65,9 @@ impl PlacedSolid {
     /// Depth of the deepest overlap with `other` once this part has moved by `by`, 0 if they are apart.
     /// Returns early with the first depth above `enough`.
     pub fn overlap(&self, by: Vec3, other: &Self, enough: f32) -> f32 {
+        if !aabb_overlap(self.min + by, self.max + by, other.min, other.max) {
+            return 0.0;
+        }
         // Relative rotation R = A^T * B, once per part pair
         let rel_r = self.rot.transpose() * other.rot;
         let abs_r = Mat3::from_cols(
