@@ -69,7 +69,7 @@ fn test_overlaps_renamed_parts_and_missing_parts() {
     assert_eq!(check_model(&atlas, &[at("9000", 0.0), at("9001", 0.0)], 0.35).collision_count, 0);
     // Pushed 3 LDU into the wall, under the tube's other numbers as well: renamed, printed, obsolete,
     // and one position of a moving part
-    for tube in ["9000", "9002", "9000p01", "9000d01", "9005", "9006-f1"] {
+    for tube in ["9000", "9002", "9000p01", "9000d01", "9005", "9006-f1", "9006p01-f1"] {
         let r = check_model(&atlas, &[at(tube, 0.0), at("9001", 3.0)], 0.35);
         assert_eq!((r.collision_count, r.missing_from_atlas), (1, 0));
         let d = r.collisions[0].min_overlap_ldu;

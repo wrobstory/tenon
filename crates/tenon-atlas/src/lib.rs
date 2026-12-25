@@ -511,7 +511,7 @@ impl Atlas {
             return Some(i);
         }
         let id = part_id.to_ascii_lowercase();
-        self.id_index.get(&id).or_else(|| self.id_index.get(plain_part_id(&id)?)).copied()
+        self.id_index.get(&id).or_else(|| self.id_index.get(&plain_part_id(&id)?)).copied()
     }
 
     #[inline]
@@ -661,9 +661,10 @@ mod tests {
     }
 }
 
-/// `71711p01` and `71711d01` -> `71711`, `3069bp02` -> `3069b`.
-fn plain_part_id(id: &str) -> Option<&str> {
+/// `71711p01` and `71711d01` -> `71711`, `3069bp02` -> `3069b`, `79717p03-f1` -> `79717-f1`.
+fn plain_part_id(id: &str) -> Option<String> {
     let digits = id.bytes().take_while(u8::is_ascii_digit).count();
     let cut = digits + id[digits..].find(['p', 'd']).filter(|&i| i <= 1)?;
-    (digits > 0 && id.len() > cut + 1).then_some(&id[..cut])
+    let end = id.find('-').unwrap_or(id.len());
+    (digits > 0 && end > cut + 1).then(|| format!("{}{}", &id[..cut], &id[end..]))
 }
