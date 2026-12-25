@@ -396,7 +396,7 @@ fn bake_part(
     );
 
     let center = 0.5 * (bmin + bmax);
-    let mut sym_flags = compute_symmetry_flags(&fine, center, ext);
+    let mut sym_flags = compute_symmetry_flags(&fine, &valid_tris, center, ext);
     if geom.bfc_certified {
         sym_flags |= 1u32 << 3;
     }
@@ -475,53 +475,86 @@ fn sample_stratified(
     out
 }
 
-/// Scale-aware, normal-checked 3-axis mirror symmetry.
+/// Exact, normal-checked 3-axis mirror symmetry.
 ///
-/// Requires BOTH position and reflected normal agreement (prevents thin asymmetric shells and
-/// stud-top / hollow-bottom bricks like `3001` from passing symmetry along their asymmetric axis).
-fn compute_symmetry_flags(pts: &[SkinPoint], center: Vec3, ext: Vec3) -> u32 {
-    let centered: Vec<(Vec3, Vec3)> = pts
-        .iter()
-        .map(|p| (Vec3::from_array(p.pos) - center, p.normal()))
-        .collect();
-    let n = centered.len();
-    if n < 8 {
+/// Every skin sample is mirrored and its distance to the part's own *triangles* is measured. (Comparing
+/// against the other samples instead fails every large part: 256 samples on a big panel sit ~15 LDU
+/// apart, further than any useful tolerance.) Requires BOTH position and reflected normal agreement
+/// (prevents thin asymmetric shells and stud-top / hollow-bottom bricks like `3001` from passing
+/// symmetry along their asymmetric axis).
+fn compute_symmetry_flags(
+    pts: &[SkinPoint],
+    tris: &[(&Triangle, Vec3, f32)],
+    center: Vec3,
+    ext: Vec3,
+) -> u32 {
+    if pts.len() < 8 {
         return 0;
     }
-    let p90_idx = (((n as f32) * 0.90).floor() as usize).min(n - 1);
-    let mut dists = vec![0.0f32; n];
+    // 256 samples are plenty here; at most 10% may miss their mirror image (small one-sided details)
+    let pts: Vec<&SkinPoint> = pts.iter().step_by((pts.len() / 256).max(1)).collect();
+    let max_misses = pts.len() / 10;
     let mut flags = 0u32;
-
     for axis in 0..3 {
-        // Scale threshold to the part's extent along this axis (max 6.0 LDU, never looser than 20% of axis extent)
-        let tol = (0.20 * ext[axis]).clamp(1.5, 6.0);
-        let tol2 = tol * tol;
-
-        for (i, &(v, nv)) in centered.iter().enumerate() {
-            let mut m = v;
-            m[axis] = -m[axis];
-            let mut mn = nv;
+        let tol = (0.20 * ext[axis]).clamp(0.5, 2.0);
+        let mut misses = 0usize;
+        for p in &pts {
+            let mut m = Vec3::from_array(p.pos);
+            m[axis] = 2.0 * center[axis] - m[axis];
+            let mut mn = p.normal();
             mn[axis] = -mn[axis];
-
-            let mut best = f32::INFINITY;
-            for &(other, on) in &centered {
-                // Require reflected normal compatibility (unsigned because uncertified parts can flip winding)
-                if mn.dot(on).abs() < 0.70 {
-                    continue;
-                }
-                let d2 = m.distance_squared(other);
-                if d2 < best {
-                    best = d2;
+            // Unsigned normal test because uncertified parts can flip winding
+            let hit = tris.iter().any(|&(t, n, _)| {
+                mn.dot(n).abs() >= 0.70
+                    && (m - t.v0).dot(n).abs() <= tol
+                    && point_triangle_dist2(m, t.v0, t.v1, t.v2) <= tol * tol
+            });
+            if !hit {
+                misses += 1;
+                if misses > max_misses {
+                    break;
                 }
             }
-            dists[i] = best;
         }
-        dists.select_nth_unstable_by(p90_idx, |a, b| a.total_cmp(b));
-        if dists[p90_idx] <= tol2 {
+        if misses <= max_misses {
             flags |= 1u32 << axis;
         }
     }
     flags
+}
+
+/// Squared distance from `p` to triangle `abc` (Ericson, Real-Time Collision Detection 5.1.5).
+fn point_triangle_dist2(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f32 {
+    let (ab, ac, ap) = (b - a, c - a, p - a);
+    let (d1, d2) = (ab.dot(ap), ac.dot(ap));
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return ap.length_squared();
+    }
+    let bp = p - b;
+    let (d3, d4) = (ab.dot(bp), ac.dot(bp));
+    if d3 >= 0.0 && d4 <= d3 {
+        return bp.length_squared();
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        return (ap - ab * (d1 / (d1 - d3))).length_squared();
+    }
+    let cp = p - c;
+    let (d5, d6) = (ab.dot(cp), ac.dot(cp));
+    if d6 >= 0.0 && d5 <= d6 {
+        return cp.length_squared();
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        return (ap - ac * (d2 / (d2 - d6))).length_squared();
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return (bp - (c - b) * w).length_squared();
+    }
+    let denom = 1.0 / (va + vb + vc);
+    (ap - ab * (vb * denom) - ac * (vc * denom)).length_squared()
 }
 
 /// Rasterize a 64x64 binary silhouette mask (pixel-center test) and compute orientation-invariant
@@ -842,4 +875,64 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A barrel-vaulted panel, `len` long (Z) and `width` wide (X), curved about its long axis.
+    fn vault(width: f32, len: f32, skew: f32) -> Vec<(Triangle, Vec3, f32)> {
+        let (nu, nv) = (24, 6);
+        let p = |i: usize, j: usize| {
+            let (u, v) = (i as f32 / nu as f32 * 2.0 - 1.0, j as f32 / nv as f32);
+            Vec3::new(u * width / 2.0, 40.0 * u * u + skew * u, v * len)
+        };
+        let mut out = Vec::new();
+        for i in 0..nu {
+            for j in 0..nv {
+                for [a, b, c] in [
+                    [p(i, j), p(i + 1, j), p(i + 1, j + 1)],
+                    [p(i, j), p(i + 1, j + 1), p(i, j + 1)],
+                ] {
+                    let n = (b - a).cross(c - a);
+                    let t = Triangle {
+                        v0: a,
+                        v1: b,
+                        v2: c,
+                        color: 16,
+                        is_stud: false,
+                    };
+                    out.push((t, n.normalize(), 0.5 * n.length()));
+                }
+            }
+        }
+        out
+    }
+
+    fn flags(width: f32, len: f32, skew: f32) -> u32 {
+        let owned = vault(width, len, skew);
+        let tris: Vec<(&Triangle, Vec3, f32)> = owned.iter().map(|(t, n, a)| (t, *n, *a)).collect();
+        let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+        let (mut cdf, mut acc) = (Vec::new(), 0.0);
+        for (t, _, a) in &owned {
+            for v in [t.v0, t.v1, t.v2] {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            acc += a;
+            cdf.push(acc);
+        }
+        let pts = sample_stratified(&tris, &cdf, acc, FINE_POINTS_PER_PART, 1);
+        compute_symmetry_flags(&pts, &tris, 0.5 * (lo + hi), hi - lo)
+    }
+
+    #[test]
+    fn test_symmetry_does_not_depend_on_part_size() {
+        // Mirror-symmetric in X and Z, not in Y, whether it is 60 or 400 LDU long
+        assert_eq!(flags(60.0, 60.0, 0.0), 0b101);
+        assert_eq!(flags(240.0, 400.0, 0.0), 0b101);
+        // Leaning to one side: only Z is left
+        assert_eq!(flags(240.0, 400.0, 30.0), 0b100);
+    }
 }
