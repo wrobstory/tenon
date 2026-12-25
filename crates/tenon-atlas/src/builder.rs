@@ -24,7 +24,8 @@ use std::sync::Arc;
 pub struct BuildConfig {
     /// Exclude stickers, patterns, minifigs, Duplo, etc. by default.
     pub skip_non_structural: bool,
-    /// Only include canonical numeric part IDs matching `^\d+[a-z]?$`.
+    /// Only include canonical numeric part IDs matching `^\d+[a-z]?$`, and those that end in `-f1`, `-f2`, ... (one
+    /// position of a moving or flexible part).
     pub canonical_ids_only: bool,
     /// Minimum bounding-box max extent in LDU to include.
     pub min_extent: f32,
@@ -88,7 +89,7 @@ pub fn build_atlas<P: AsRef<Path>>(
     out_path: P,
     cfg: &BuildConfig,
 ) -> Result<BuildStats> {
-    let id_re = Regex::new(r"^\d+[a-z]?$")?;
+    let id_re = Regex::new(r"^\d+[a-z]?(-f\d+)?$")?;
     let skip_re = Regex::new(SKIP_PATTERN)?;
 
     let candidate_ids: Vec<String> = lib
@@ -105,17 +106,18 @@ pub fn build_atlas<P: AsRef<Path>>(
     let mut baked: Vec<BakedPart> = candidate_ids
         .par_iter()
         .filter_map(|id| {
-            // Renamed parts (`~Moved to 3023b`) and `~`/`=`/`_` subparts must not show up twice in
-            // searches, but models use them: bake them so that they can only be looked up by name.
+            // Renamed parts (`~Moved to 3023b`), `~`/`=`/`_` subparts and aliases, and the positions
+            // of a moving part (`-f1`) must not show up twice in searches, but models use them: bake
+            // them so that they can only be looked up by name.
             let raw = lib.raw_title(id)?;
             let title = lib.description(id)?;
             let hidden = |t: &str| t.starts_with(['~', '=', '_']);
-            if cfg.skip_non_structural && (hidden(&title) || skip_re.is_match(&title)) {
+            if cfg.skip_non_structural && skip_re.is_match(&title) {
                 return None;
             }
             let geom = lib.load_part(id)?;
             let mut part = bake_part(&geom, rebrickable, cfg, Arc::clone(&fft64))?;
-            if hidden(&raw) {
+            if hidden(&raw) || id.contains('-') {
                 part.desc = title;
                 part.sym_flags |= PART_LOOKUP_ONLY;
             }

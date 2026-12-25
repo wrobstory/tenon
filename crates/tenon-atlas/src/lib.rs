@@ -504,12 +504,14 @@ impl Atlas {
         )
     }
 
-    #[inline]
+    /// A printed or stickered part (`71711p01`, `3069bd02`) that is not in the atlas itself is found
+    /// as the plain part, which has the same shape.
     pub fn part_index(&self, part_id: &str) -> Option<usize> {
         if let Some(&i) = self.id_index.get(part_id) {
             return Some(i);
         }
-        self.id_index.get(&part_id.to_ascii_lowercase()).copied()
+        let id = part_id.to_ascii_lowercase();
+        self.id_index.get(&id).or_else(|| self.id_index.get(plain_part_id(&id)?)).copied()
     }
 
     #[inline]
@@ -657,4 +659,11 @@ mod tests {
             assert!((dec - v).length() < 3e-4, "v={v:?} dec={dec:?}");
         }
     }
+}
+
+/// `71711p01` and `71711d01` -> `71711`, `3069bp02` -> `3069b`.
+fn plain_part_id(id: &str) -> Option<&str> {
+    let digits = id.bytes().take_while(u8::is_ascii_digit).count();
+    let cut = digits + id[digits..].find(['p', 'd']).filter(|&i| i <= 1)?;
+    (digits > 0 && id.len() > cut + 1).then_some(&id[..cut])
 }

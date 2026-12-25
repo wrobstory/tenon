@@ -58,14 +58,18 @@ fn test_overlaps_renamed_parts_and_missing_parts() {
     write("9003", format!("0 Holder\n0 BFC CERTIFY CCW\n{}{}{hole}", walls(12.0), ends(12.0, 8.0)));
     write("9004", format!("0 Pin\n0 BFC CERTIFY CCW\n{}{}{cyl}", walls(8.0), ends(8.0, 0.0)));
     write("9002", "0 ~Moved to 9000\n1 16 0 0 0 1 0 0 0 1 0 0 0 1 9000.dat\n".into());
+    let tube = fs::read_to_string(dir.join("parts/9000.dat")).unwrap();
+    write("9005", tube.replace("0 Tube", "0 ~Tube (Obsolete)"));
+    write("9006-f1", tube.replace("0 Tube", "0 Tube (Extended)"));
     let path = dir.join("test.atlas");
     build_atlas(&LDrawLibrary::open(&[&dir]).unwrap(), None, &path, &BuildConfig::default()).unwrap();
     let atlas = Atlas::open(&path).unwrap();
 
     // The bar fills the tube's hole exactly: touching, not overlapping
     assert_eq!(check_model(&atlas, &[at("9000", 0.0), at("9001", 0.0)], 0.35).collision_count, 0);
-    // Pushed 3 LDU into the wall, under the tube's old number as well
-    for tube in ["9000", "9002"] {
+    // Pushed 3 LDU into the wall, under the tube's other numbers as well: renamed, printed, obsolete,
+    // and one position of a moving part
+    for tube in ["9000", "9002", "9000p01", "9000d01", "9005", "9006-f1"] {
         let r = check_model(&atlas, &[at(tube, 0.0), at("9001", 3.0)], 0.35);
         assert_eq!((r.collision_count, r.missing_from_atlas), (1, 0));
         let d = r.collisions[0].min_overlap_ldu;

@@ -30,7 +30,7 @@ All sections are 64-byte aligned for direct zero-copy `mmap` slicing (`bytemuck:
 | `boxes` | `SolidBox` | 12 B | Boxes inside the part's plastic, studs included, holes and hollows left empty (`solid.rs`), largest first, up to 4096 per part, in 1/32 LDU |
 | `color_ovf` | `u16` | 2 B | Overflow color IDs `>= 256` |
 
-Renamed parts (`~Moved to`) and, with `--include-all`, subparts are baked as **lookup only**: `check_model` finds them under their own ID, searches skip them.
+Renamed parts (`~Moved to`), obsolete ones and subparts (`~`), aliases (`=`) and the positions of a moving part (`80028-f1`) are baked as **lookup only**: `check_model` finds them under their own ID, searches skip them. A printed or stickered part (`71711p01`, `3069bd01`) that is not in the atlas is looked up as the plain one, which has the same shape.
 
 `check_model` limits: about 45 parts have no closed interior in LDraw (chains, nets, strings) and never overlap; clips, bars, ball joints and hinges are not recognized as `joints`; overlaps shallower than about 1.5 LDU between round parts can be missed.
 
