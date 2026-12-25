@@ -472,6 +472,76 @@ mod tests {
     }
 
     #[test]
+    fn test_auto_clearance_frees_thin_plates_that_cross() {
+        use std::fs;
+        use tenon_atlas::builder::{BuildConfig, build_atlas};
+        use tenon_core::overlap::{DEFAULT_TOLERANCE_LDU, PlacedSolid};
+        use tenon_core::row_major_to_mat3;
+        use tenon_ldraw::LDrawLibrary;
+
+        // A plate of 160 x 4 x 120 LDU
+        let dir = std::env::temp_dir().join(format!("tenon-lam-plates-{}", std::process::id()));
+        fs::create_dir_all(dir.join("parts")).unwrap();
+        let c = [(-80, -60), (80, -60), (80, 60), (-80, 60)];
+        let mut dat = String::from("0 Test Plate\n");
+        for i in 0..4 {
+            let ((ax, az), (bx, bz)) = (c[i], c[(i + 1) % 4]);
+            dat.push_str(&format!("4 16 {ax} 0 {az} {bx} 0 {bz} {bx} 4 {bz} {ax} 4 {az}\n"));
+        }
+        dat.push_str("4 16 -80 0 -60 80 0 -60 80 0 60 -80 0 60\n4 16 -80 4 60 80 4 60 80 4 -60 -80 4 -60\n");
+        fs::write(dir.join("parts/9101.dat"), dat).unwrap();
+        let path = dir.join("test.atlas");
+        build_atlas(&LDrawLibrary::open(&[&dir]).unwrap(), None, &path, &BuildConfig::default()).unwrap();
+        let atlas = Atlas::open(&path).unwrap();
+
+        // Both lie on y = 0 and meet at x = 0, 8 LDU too far; the second is tilted, so that they cross
+        // along a line through both faces
+        let site = |i: i32| [(i % 81 - 40) as f32 * 4.0, 0.0, (i / 81 - 15) as f32 * 4.0];
+        let points: Vec<[f32; 3]> = (0..81 * 31).map(site).collect();
+        let normals = vec![[0.0, -1.0, 0.0]; points.len()];
+        let part = |x: f32, tilt: f32| AssemblyPartSpec {
+            part_id: "9101".into(),
+            surface_index: 0,
+            rotation: [[1.0, 0.0, 0.0], [0.0, tilt.cos(), -tilt.sin()], [0.0, tilt.sin(), tilt.cos()]],
+            translation: [x, 0.0, 0.0],
+            locked: false,
+            surface_weight: 1.0,
+        };
+        let overlap = |p: [([[f32; 3]; 3], [f32; 3]); 2]| {
+            let [a, b] = p.map(|(rot, pos)| {
+                let boxes = atlas.part_boxes(atlas.part_index("9101").unwrap());
+                PlacedSolid::new(boxes, row_major_to_mat3(rot), pos.into(), DEFAULT_TOLERANCE_LDU).unwrap()
+            });
+            a.overlap(glam::Vec3::ZERO, &b, f32::INFINITY)
+        };
+        for weight in [2.0, 40.0] {
+            let parts = vec![part(-76.0, 0.0), part(76.0, 0.15)];
+            assert!(overlap([0, 1].map(|i| (parts[i].rotation, parts[i].translation))) > 3.0);
+            let problem = AssemblyOptProblem {
+                surfaces: vec![TargetSurfaceSpec { points: points.clone(), normals: normals.clone(), cell: 4.0, pad: 32.0 }],
+                parts,
+                sockets: Vec::new(),
+                creases: Vec::new(),
+                clearances: Vec::new(),
+                obstacles: Vec::new(),
+                config: AssemblyOptConfig {
+                    auto_clearance: true,
+                    auto_clearance_weight: weight,
+                    ..Default::default()
+                },
+            };
+            let r = optimize_assembly(&atlas, &problem).unwrap().parts;
+            let left = overlap([0, 1].map(|i| (r[i].rotation, r[i].translation)));
+            assert!(left < 0.1, "weight {weight}: {left} LDU left, {r:?}");
+            // Side by side on the surface, neither lifted off it nor far away
+            for p in &r {
+                assert!(p.translation[1].abs() < 3.0 && p.delta_translation_ldu < 20.0, "weight {weight}: {p:?}");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_optimize_assembly_obstacle_sdf_repulsion_and_coverage() {
         use std::fs;
         use tenon_atlas::builder::{BuildConfig, build_atlas};
@@ -598,7 +668,7 @@ mod tests {
             rep_cov.parts[0].translation
         );
 
-        // (C) H2 regression: `auto_clearance: true` pushes two overlapping moving parts apart via real SDF repulsion!
+        // (C) H2 regression: `auto_clearance: true` pushes two overlapping moving parts apart
         let prob_ac = AssemblyOptProblem {
             surfaces: vec![prob_obs.surfaces[0].clone()],
             parts: vec![

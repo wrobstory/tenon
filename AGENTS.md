@@ -59,8 +59,8 @@ Tenon strictly follows standard **LDraw coordinates** throughout every API:
    - `parts`: `[{part_id, surface_index, rotation, translation, locked, surface_weight}]`.
    - `sockets`: inter-part connector or seam pairs (`part_a/pos_a/axis_a` ↔ `part_b/pos_b/axis_b`, where mated axes oppose: `axis_a + axis_b ≈ 0`).
    - `creases`: local-point-to-world-point anchors (`part_index`, `local_pos`, `target_pos`, `weight`).
-   - `obstacles`: stationary placed parts (`[{part_id, rot, pos}]`) whose solid boxes generate smooth half-space SDF repulsion (`config.obstacle_margin`, `config.obstacle_weight`).
-   - `clearances` or `config.auto_clearance: true`: soft collision barriers between adjacent moving parts.
+   - `obstacles`: stationary placed parts (`[{part_id, rot, pos}]`) that moving parts are pushed out of and kept `config.obstacle_margin` LDU away from (`config.obstacle_weight`).
+   - `config.auto_clearance: true`: the same between the parts themselves (`config.auto_clearance_weight`). Parts that overlap slide apart along their surface. `clearances` instead keeps chosen pairs of points apart.
    - `config.cover_weight` / `config.cover_sigma`: optional smooth Gaussian target-coverage pull (`1 - exp(-d^2 / sigma^2)`) to slide panels into optimal fairing coverage while holding sockets and obstacle clearance.
 6. **Mount & verify physical buildability**:
    - Call `free_connectors` to find open studs, pins, axles, sockets, or holes whose outward insertion corridor is actually unobstructed by neighboring solid plastic.
