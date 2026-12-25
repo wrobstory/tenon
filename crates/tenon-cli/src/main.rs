@@ -184,6 +184,11 @@ fn make_backend(choice: BackendChoice) -> Result<Box<dyn ComputeBackend>> {
 }
 
 fn main() -> Result<()> {
+    // Rust ignores SIGPIPE, so that `tenon ... | head` would panic: stop quietly like other tools
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let cli = Cli::parse();
     if cli.threads > 0 {
         let _ = rayon::ThreadPoolBuilder::new()

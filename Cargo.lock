@@ -588,6 +588,7 @@ dependencies = [
  "anyhow",
  "clap",
  "glam",
+ "libc",
  "rayon",
  "serde",
  "serde_json",
