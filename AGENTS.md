@@ -29,7 +29,7 @@ Tenon strictly follows standard **LDraw coordinates** throughout every API:
 | Plate height | **8 LDU** (3.2 mm); **Brick height = 24 LDU** (3 plates = 9.6 mm) |
 | Rotation matrices | **3×3 row-major** `[[r00, r01, r02], [r10, r11, r12], [r20, r21, r22]]`, mapping `p_world = R * p_local + t` (same order as LDraw Type 1 lines: `a b c / d e f / g h i`) |
 | Surface normals | Outward unit vectors (`+h` = protruding *outside* the aerodynamic envelope; `-h` = tucked *inside*) |
-| Symmetry plane (`symmetric: true`) | World plane **`x = 0`**. Every anchor MUST satisfy `|pos.x| <= 0.5` and `|normal.x| <= 0.05` (validated strictly; invalid anchors error immediately) |
+| Symmetry plane (`symmetric: true`) | World plane **`x = 0`**. Anchors up to 10 LDU and 20 degrees off are moved onto the plane; others error immediately |
 
 ---
 

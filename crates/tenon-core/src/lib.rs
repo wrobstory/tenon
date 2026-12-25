@@ -162,8 +162,8 @@ impl Anchor {
         Vec3::from_array(self.pos)
     }
 
-    /// Validate that an anchor is well-formed (finite, orthonormal) and, if `symmetric`,
-    /// lies on the x = 0 mirror plane with normal in the yz plane (`|pos.x| <= 1e-2 && |n.x| <= 1e-2`).
+    /// Validate that an anchor is well-formed (finite, orthonormal) and, if `symmetric`, close enough
+    /// to the mirror plane to be moved onto it: 10 LDU, and a normal within 20 degrees.
     pub fn validate(&self, symmetric: bool) -> Result<()> {
         let p = self.pos_vec();
         let b = self.basis_mat();
@@ -178,21 +178,30 @@ impl Anchor {
             bail!("anchor basis must be a proper orthonormal frame (det ~ 1)");
         }
         if symmetric {
-            if p.x.abs() > 0.5 {
+            if p.x.abs() > 10.0 {
                 bail!(
-                    "symmetric=true requires anchor on x=0 plane (got pos.x = {})",
+                    "symmetric=true requires anchors within 10 LDU of the x=0 plane (got pos.x = {})",
                     p.x
                 );
             }
             // Outward normal is -b.y_axis; local X maps to world X only when b.x_axis ~ +/-X
-            if b.y_axis.x.abs() > 0.05 {
+            if b.y_axis.x.abs() > 0.35 {
                 bail!(
-                    "symmetric=true requires anchor normal in yz plane (got normal.x = {})",
+                    "symmetric=true requires anchor normals within 20 degrees of the yz plane (got normal.x = {})",
                     -b.y_axis.x
                 );
             }
         }
         Ok(())
+    }
+
+    /// The anchor moved onto the mirror plane x = 0, with its normal turned into the plane.
+    fn on_mirror_plane(&self) -> Result<Self> {
+        let n = -self.basis_mat().y_axis;
+        if self.pos[0] == 0.0 && n.x == 0.0 {
+            return Ok(*self);
+        }
+        Self::from_normal([0.0, self.pos[1], self.pos[2]], [0.0, n.y, n.z])
     }
 }
 
@@ -1317,6 +1326,12 @@ pub trait ComputeBackend: Send + Sync {
     ) -> Result<SearchReport> {
         let t_total = std::time::Instant::now();
         query.validate()?;
+        let mut query = std::borrow::Cow::Borrowed(query);
+        if query.symmetric {
+            let anchors = query.anchors.iter().map(Anchor::on_mirror_plane).collect::<Result<_>>()?;
+            query.to_mut().anchors = anchors;
+        }
+        let query = query.as_ref();
         if query.mirrorable && !atlas.has_mirrors() {
             bail!("this atlas does not know mirror images; rebuild it with `tenon build-atlas`");
         }
@@ -1430,5 +1445,12 @@ mod tests {
         assert!(bad.validate(false).is_ok());
         let good = Anchor::from_normal([0.0, -500.0, -400.0], [0.0, -0.5, -0.866]).unwrap();
         assert!(good.validate(true).is_ok());
+        assert_eq!(good.on_mirror_plane().unwrap().basis, good.basis);
+        // A point sampled next to the plane is moved onto it
+        let near = Anchor::from_normal([0.8, -500.0, -400.0], [0.1, -0.5, -0.866]).unwrap();
+        assert!(near.validate(true).is_ok());
+        let moved = near.on_mirror_plane().unwrap();
+        assert_eq!((moved.pos, moved.basis[0]), (good.pos, [1.0, 0.0, 0.0]));
+        assert!(moved.basis_mat().y_axis.abs_diff_eq(good.basis_mat().y_axis, 1e-4));
     }
 }
