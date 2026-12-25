@@ -1,0 +1,17 @@
+[package]
+name = "tenon-metal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tenon-atlas.workspace = true
+tenon-core.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-metal.workspace = true

@@ -1,0 +1,54 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tenon-ldraw",
+    "crates/tenon-atlas",
+    "crates/tenon-core",
+    "crates/tenon-cpu",
+    "crates/tenon-metal",
+    "crates/tenon-laminate",
+    "crates/tenon-ffi",
+    "crates/tenon-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/wrobstory/tenon"
+homepage = "https://github.com/wrobstory/tenon"
+description = "High-performance, cross-platform LEGO geometry, part search, verification, and differentiable pose-optimization engine with pluggable GPU backends"
+
+[workspace.dependencies]
+anyhow = "1.0"
+bytemuck = { version = "1.25", features = ["derive"] }
+clap = { version = "4.6", features = ["derive"] }
+fastrand = "2.5"
+flate2 = "1.1"
+glam = "0.32"
+memmap2 = "0.9"
+rayon = "1.12"
+regex = "1.13"
+rustc-hash = "2.1"
+rustfft = "6.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+
+# macOS native Metal backend
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-metal = "0.3"
+
+# Internal crates
+tenon-ldraw = { path = "crates/tenon-ldraw" }
+tenon-atlas = { path = "crates/tenon-atlas" }
+tenon-core = { path = "crates/tenon-core" }
+tenon-cpu = { path = "crates/tenon-cpu" }
+tenon-metal = { path = "crates/tenon-metal" }
+tenon-laminate = { path = "crates/tenon-laminate" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

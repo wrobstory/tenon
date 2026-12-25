@@ -1,0 +1,16 @@
+[package]
+name = "tenon-cpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tenon-atlas.workspace = true
+tenon-core.workspace = true
+tenon-ldraw.workspace = true
+glam.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+rustfft.workspace = true
+serde.workspace = true

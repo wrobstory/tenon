@@ -1,0 +1,18 @@
+[package]
+name = "tenon-atlas"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tenon-ldraw.workspace = true
+bytemuck.workspace = true
+fastrand.workspace = true
+glam.workspace = true
+memmap2.workspace = true
+rayon.workspace = true
+regex.workspace = true
+rustc-hash.workspace = true
+rustfft.workspace = true
+serde.workspace = true

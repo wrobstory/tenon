@@ -1,0 +1,22 @@
+# Rust build outputs
+/target/
+**/*.rs.bk
+
+# Compiled binary atlases (built locally from user's LDraw library — never redistribute LDraw data)
+*.atlas
+*.atlas.tmp.*
+
+# Generated benchmark surface clouds (regenerate via `python3 bench/gen_nsr_surfaces.py`)
+bench/surfaces/
+
+# Python caches
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+
+# OS & editor files
+.DS_Store
+.idea/
+.vscode/
+*.swp

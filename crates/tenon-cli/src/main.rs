@@ -1,0 +1,911 @@
+//! `tenon` CLI & stateful MCP server for Tenon.
+
+use anyhow::{Context, Result, bail};
+use tenon_atlas::Atlas;
+use tenon_atlas::builder::{BuildConfig, build_atlas};
+use tenon_core::{Anchor, ComputeBackend, PreparedSurface, SurfaceQuery};
+use tenon_cpu::CpuBackend;
+use tenon_cpu::outline::{OutlineQuery, search_outline};
+use tenon_cpu::verify::check_model;
+#[cfg(feature = "laminate")]
+use tenon_laminate::{AssemblyOptProblem, LaminateBackend, optimize_assembly};
+use tenon_ldraw::{LDrawLibrary, RebrickableColors, load_model};
+use tenon_metal::MetalBackend;
+use clap::{Parser, Subcommand, ValueEnum};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, BufRead, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::time::Instant;
+
+#[derive(Parser)]
+#[command(
+    name = "tenon",
+    about = "Tenon: fast cross-platform LEGO geometry, search, and verification engine"
+)]
+struct Cli {
+    /// Max CPU worker threads (default: 4 to stay cool on laptop P-cores; 0 = all cores)
+    #[arg(long, global = true, default_value_t = 4)]
+    threads: usize,
+
+    #[command(subcommand)]
+    cmd: Command,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum BackendChoice {
+    Auto,
+    Metal,
+    Cpu,
+    #[cfg(feature = "laminate")]
+    Laminate,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Compile an LDraw library (+ optional Rebrickable elements.csv.gz) into a binary parts.atlas
+    BuildAtlas {
+        /// One or more LDraw root directories (earlier wins)
+        #[arg(long = "ldraw", required = true)]
+        ldraw_dirs: Vec<PathBuf>,
+        /// Optional Rebrickable elements.csv.gz for part color availability
+        #[arg(long)]
+        rebrickable: Option<PathBuf>,
+        /// Output path for compiled binary atlas (published atomically)
+        #[arg(long, default_value = "parts.atlas")]
+        out: PathBuf,
+        /// Include non-structural parts (stickers, minifigs, Duplo, etc.) and non-canonical IDs
+        #[arg(long)]
+        include_all: bool,
+    },
+    /// Inspect an atlas file
+    Info {
+        #[arg(long)]
+        atlas: PathBuf,
+    },
+    /// Search catalog parts fitting a 3D target surface JSON file
+    SearchSurface {
+        #[arg(long)]
+        atlas: PathBuf,
+        #[arg(long)]
+        surface: PathBuf,
+        #[arg(long, value_enum, default_value_t = BackendChoice::Auto)]
+        backend: BackendChoice,
+        #[arg(long, default_value_t = 4.0)]
+        cell: f32,
+        #[arg(long, default_value_t = 48.0)]
+        pad: f32,
+        #[arg(long)]
+        json_out: bool,
+    },
+    /// Search catalog parts matching a 2D polygon silhouette JSON file
+    SearchOutline {
+        #[arg(long)]
+        atlas: PathBuf,
+        #[arg(long)]
+        query: PathBuf,
+        #[arg(long)]
+        json_out: bool,
+    },
+    /// Check an `.ldr` / `.mpd` assembly for overlaps and open clean-room connectors
+    Check {
+        #[arg(long)]
+        atlas: PathBuf,
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long, default_value_t = 0.35)]
+        tolerance: f32,
+        #[arg(long)]
+        json_out: bool,
+    },
+    /// Benchmark CPU (Rayon) vs Apple Metal GPU (and Laminate C99) head-to-head on a surface file
+    Bench {
+        #[arg(long)]
+        atlas: PathBuf,
+        #[arg(long)]
+        surface: PathBuf,
+        #[arg(long, default_value_t = 5)]
+        iters: usize,
+        #[arg(long, default_value_t = 4.0)]
+        cell: f32,
+        #[arg(long, default_value_t = 48.0)]
+        pad: f32,
+    },
+    /// Jointly optimize 6-DOF poses of multiple coupled LEGO parts using Laminate `@grad` AD
+    #[cfg(feature = "laminate")]
+    OptimizeAssembly {
+        #[arg(long)]
+        atlas: PathBuf,
+        #[arg(long)]
+        problem: PathBuf,
+        #[arg(long)]
+        json_out: bool,
+    },
+    /// Run a persistent stateful MCP stdio server keeping the mmap'd atlas, Metal GPU, and prepared surfaces hot
+    Mcp {
+        #[arg(long)]
+        atlas: PathBuf,
+        #[arg(long, value_enum, default_value_t = BackendChoice::Auto)]
+        backend: BackendChoice,
+    },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct SurfaceInput {
+    points: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    #[serde(default)]
+    anchors: Vec<AnchorSpec>,
+    #[serde(default)]
+    query: SurfaceQuery,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+enum AnchorSpec {
+    Full(Anchor),
+    PosNormal { pos: [f32; 3], normal: [f32; 3] },
+}
+
+impl SurfaceInput {
+    fn into_parts(mut self) -> Result<(Vec<[f32; 3]>, Vec<[f32; 3]>, SurfaceQuery)> {
+        if self.query.anchors.is_empty() {
+            for a in self.anchors {
+                match a {
+                    AnchorSpec::Full(anc) => self.query.anchors.push(anc),
+                    AnchorSpec::PosNormal { pos, normal } => {
+                        self.query.anchors.push(Anchor::from_normal(pos, normal)?);
+                    }
+                }
+            }
+        }
+        Ok((self.points, self.normals, self.query))
+    }
+}
+
+fn trunc_utf8(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+fn make_backend(choice: BackendChoice) -> Result<Box<dyn ComputeBackend>> {
+    match choice {
+        BackendChoice::Cpu => Ok(Box::new(CpuBackend::new())),
+        BackendChoice::Metal => Ok(Box::new(MetalBackend::new()?)),
+        #[cfg(feature = "laminate")]
+        BackendChoice::Laminate => Ok(Box::new(LaminateBackend::new())),
+        BackendChoice::Auto => match MetalBackend::new() {
+            Ok(m) => Ok(Box::new(m)),
+            Err(_) => Ok(Box::new(CpuBackend::new())),
+        },
+    }
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    if cli.threads > 0 {
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(cli.threads)
+            .build_global();
+    }
+
+    match cli.cmd {
+        Command::BuildAtlas {
+            ldraw_dirs,
+            rebrickable,
+            out,
+            include_all,
+        } => {
+            let t0 = Instant::now();
+            let lib = LDrawLibrary::open(&ldraw_dirs)?;
+            eprintln!(
+                "Indexed {} LDraw files ({} top-level parts) in {:.0} ms",
+                lib.file_count(),
+                lib.part_ids().len(),
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+
+            let reb = if let Some(path) = rebrickable {
+                let tr = Instant::now();
+                let r = RebrickableColors::load(&path)?;
+                eprintln!(
+                    "Loaded Rebrickable colors in {:.0} ms",
+                    tr.elapsed().as_secs_f64() * 1000.0
+                );
+                Some(r)
+            } else {
+                None
+            };
+
+            let cfg = BuildConfig {
+                skip_non_structural: !include_all,
+                canonical_ids_only: !include_all,
+                ..Default::default()
+            };
+            let tb = Instant::now();
+            let stats = build_atlas(&lib, reb.as_ref(), &out, &cfg)?;
+            println!(
+                "Built {} in {:.2} s: {} parts baked (from {} scanned), {} coarse pts, {} fine pts, {} connectors, {:.2} MB",
+                out.display(),
+                tb.elapsed().as_secs_f64(),
+                stats.baked_parts,
+                stats.scanned_parts,
+                stats.total_coarse_points,
+                stats.total_fine_points,
+                stats.total_connectors,
+                (stats.output_bytes as f64) / (1024.0 * 1024.0)
+            );
+        }
+
+        Command::Info { atlas } => {
+            let t0 = Instant::now();
+            let a = Atlas::open(&atlas)?;
+            let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let sym_parts = a.parts().iter().filter(|p| p.sym_mask() != 0).count();
+            let sym_all3 = a.parts().iter().filter(|p| p.sym_mask() == 0b111).count();
+            println!("Atlas: {} (mmap + validated in {:.3} ms)", atlas.display(), load_ms);
+            println!(
+                "  Parts:          {} ({} with >=1 mirror plane, {} all-3-axis)",
+                a.parts().len(),
+                sym_parts,
+                sym_all3
+            );
+            println!("  Has colors:     {}", a.has_colors());
+            println!("  Coarse points:  {} (16B each)", a.coarse_points().len());
+            println!("  Fine points:    {} (16B each)", a.fine_points().len());
+            println!("  Outline views:  {}", a.outline_views().len());
+            println!("  Connectors:     {}", a.connectors().len());
+            println!("  Collision boxes:{}", a.collision_boxes().len());
+        }
+
+        Command::SearchSurface {
+            atlas,
+            surface,
+            backend,
+            cell,
+            pad,
+            json_out,
+        } => {
+            let a = Atlas::open(&atlas)?;
+            let be = make_backend(backend)?;
+            let input: SurfaceInput = serde_json::from_str(
+                &fs::read_to_string(&surface)
+                    .with_context(|| format!("reading {}", surface.display()))?,
+            )?;
+            let (pts, nrms, query) = input.into_parts()?;
+            let prep = be.prepare_surface(&pts, &nrms, cell, pad)?;
+            let report = be.search_surface(&a, prep.as_ref(), &query)?;
+
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "surface_build_ms": prep.grid().build_ms,
+                        "report": report,
+                    }))?
+                );
+            } else {
+                println!(
+                    "[{}] grid={:.2} ms | search={:.2} ms (coarse={:.2} ms, refine={:.2} ms) | parts={} coarse_poses={} refined={}",
+                    report.backend,
+                    prep.grid().build_ms,
+                    report.total_ms,
+                    report.coarse_ms,
+                    report.refine_ms,
+                    report.candidate_parts,
+                    report.coarse_poses_tested,
+                    report.refined_poses
+                );
+                for m in &report.matches {
+                    println!(
+                        "  {:7.0} good {:6.0} out {:5.0}  {:8} {}",
+                        m.score,
+                        m.good,
+                        m.out,
+                        m.part_id,
+                        trunc_utf8(&m.desc, 64)
+                    );
+                }
+            }
+        }
+
+        Command::SearchOutline {
+            atlas,
+            query,
+            json_out,
+        } => {
+            let a = Atlas::open(&atlas)?;
+            let q: OutlineQuery = serde_json::from_str(&fs::read_to_string(&query)?)?;
+            let report = search_outline(&a, &q);
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Outline search: {:.2} ms (stage1={:.2} ms, stage2={:.2} ms) | views={} shortlist={}",
+                    report.total_ms,
+                    report.stage1_ms,
+                    report.stage2_ms,
+                    report.candidate_views,
+                    report.shortlisted
+                );
+                for m in &report.matches {
+                    println!(
+                        "  IoU {:.3}  {:5} flip={} ang={:5.1} off=({:5.1},{:5.1})  {:8} {}",
+                        m.iou,
+                        m.view,
+                        m.flip as u8,
+                        m.angle_deg,
+                        m.offset_ldu[0],
+                        m.offset_ldu[1],
+                        m.part_id,
+                        trunc_utf8(&m.desc, 52)
+                    );
+                }
+            }
+        }
+
+        Command::Check {
+            atlas,
+            model,
+            tolerance,
+            json_out,
+        } => {
+            let a = Atlas::open(&atlas)?;
+            let placed = load_model(&model)?;
+            let report = check_model(&a, &placed, tolerance);
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Checked {} parts ({} missing from atlas) in {:.2} ms: {} potential overlaps, {} mated connectors, {} open connectors",
+                    report.parts_checked,
+                    report.missing_from_atlas,
+                    report.elapsed_ms,
+                    report.collision_count,
+                    report.mated_connectors,
+                    report.open_connectors
+                );
+                for c in report.collisions.iter().take(20) {
+                    println!(
+                        "  OVERLAP {:.2} LDU: #{} {} <-> #{} {}",
+                        c.min_overlap_ldu, c.idx_a, c.part_a, c.idx_b, c.part_b
+                    );
+                }
+            }
+        }
+
+        Command::Bench {
+            atlas,
+            surface,
+            iters,
+            cell,
+            pad,
+        } => {
+            let t_open = Instant::now();
+            let a = Atlas::open(&atlas)?;
+            let mmap_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+            let input: SurfaceInput = serde_json::from_str(&fs::read_to_string(&surface)?)?;
+            let (pts, nrms, query) = input.into_parts()?;
+
+            println!(
+                "Atlas mmap+validate: {:.3} ms ({} parts) | Surface: {} pts | Query: sym={} extent=[{:.0},{:.0}] anchors={} K={}",
+                mmap_ms,
+                a.parts().len(),
+                pts.len(),
+                query.symmetric,
+                query.min_extent,
+                query.max_extent,
+                query.anchors.len(),
+                query.refine_top_k
+            );
+
+            // CPU Rayon benchmark (warmup + median of `iters` runs)
+            let cpu = CpuBackend::new();
+            let cpu_prep = cpu.prepare_surface(&pts, &nrms, cell, pad)?;
+            let _ = cpu.search_surface(&a, cpu_prep.as_ref(), &query)?;
+            let mut cpu_runs = Vec::new();
+            let mut cpu_last = None;
+            for _ in 0..iters.max(1) {
+                let r = cpu.search_surface(&a, cpu_prep.as_ref(), &query)?;
+                cpu_runs.push((r.total_ms, r.coarse_ms, r.refine_ms));
+                cpu_last = Some(r);
+            }
+            cpu_runs.sort_by(|x, y| x.0.total_cmp(&y.0));
+            let cpu_med = cpu_runs[cpu_runs.len() / 2];
+            let cpu_rep = cpu_last.unwrap();
+            println!(
+                "  CPU ({} threads): grid={:.2} ms | median={:.2} ms (coarse={:.2} ms, refine={:.2} ms) | parts={} poses={} refined={}",
+                rayon::current_num_threads(),
+                cpu_prep.grid().build_ms,
+                cpu_med.0,
+                cpu_med.1,
+                cpu_med.2,
+                cpu_rep.candidate_parts,
+                cpu_rep.coarse_poses_tested,
+                cpu_rep.refined_poses
+            );
+
+            // Metal GPU benchmark (warmup + median + full top-N parity report)
+            match MetalBackend::new() {
+                Ok(metal) => {
+                    let m_prep = metal.prepare_surface(&pts, &nrms, cell, pad)?;
+                    let warm = metal.search_surface(&a, m_prep.as_ref(), &query)?;
+                    let mut m_runs = Vec::new();
+                    let mut m_last = None;
+                    for _ in 0..iters.max(1) {
+                        let r = metal.search_surface(&a, m_prep.as_ref(), &query)?;
+                        m_runs.push((r.total_ms, r.coarse_ms, r.refine_ms));
+                        m_last = Some(r);
+                    }
+                    m_runs.sort_by(|x, y| x.0.total_cmp(&y.0));
+                    let m_med = m_runs[m_runs.len() / 2];
+                    let m_rep = m_last.unwrap();
+
+                    let n_cmp = cpu_rep.matches.len().min(m_rep.matches.len());
+                    let exact_ranks = (0..n_cmp)
+                        .filter(|&i| cpu_rep.matches[i].part_id == m_rep.matches[i].part_id)
+                        .count();
+                    let cpu_set: std::collections::HashSet<&str> =
+                        cpu_rep.matches.iter().map(|m| m.part_id.as_str()).collect();
+                    let shared = m_rep
+                        .matches
+                        .iter()
+                        .filter(|m| cpu_set.contains(m.part_id.as_str()))
+                        .count();
+
+                    println!(
+                        "  Metal ({}): first={:.2} ms | warm median={:.2} ms (coarse={:.2} ms, refine={:.2} ms) | speedup vs CPU: {:.2}x | parity: {}/{} shared, {}/{} exact rank",
+                        metal.device_name(),
+                        warm.total_ms,
+                        m_med.0,
+                        m_med.1,
+                        m_med.2,
+                        cpu_med.0 / m_med.0.max(1e-6),
+                        shared,
+                        n_cmp,
+                        exact_ranks,
+                        n_cmp
+                    );
+
+                    println!("  Top 8 comparison (CPU vs Metal):");
+                    for i in 0..8.min(n_cmp) {
+                        let c = &cpu_rep.matches[i];
+                        let m = &m_rep.matches[i];
+                        println!(
+                            "    #{:2}  CPU: {:7} {:6.0} (g={:6.0} o={:4.0})  |  Metal: {:7} {:6.0} (g={:6.0} o={:4.0})  {}",
+                            i + 1,
+                            c.part_id,
+                            c.score,
+                            c.good,
+                            c.out,
+                            m.part_id,
+                            m.score,
+                            m.good,
+                            m.out,
+                            trunc_utf8(&m.desc, 42)
+                        );
+                    }
+                }
+                Err(e) => {
+                    println!("  Metal unavailable ({e}); showing CPU top 8:");
+                    for (i, c) in cpu_rep.matches.iter().take(8).enumerate() {
+                        println!(
+                            "    #{:2}  {:7} {:6.0} (g={:6.0} o={:4.0})  {}",
+                            i + 1,
+                            c.part_id,
+                            c.score,
+                            c.good,
+                            c.out,
+                            trunc_utf8(&c.desc, 55)
+                        );
+                    }
+                }
+            }
+
+            #[cfg(feature = "laminate")]
+            {
+                let lam = LaminateBackend::new();
+                let l_prep = lam.prepare_surface(&pts, &nrms, cell, pad)?;
+                let _ = lam.search_surface(&a, l_prep.as_ref(), &query)?;
+                let mut l_runs = Vec::new();
+                let mut l_last = None;
+                for _ in 0..iters.max(1) {
+                    let r = lam.search_surface(&a, l_prep.as_ref(), &query)?;
+                    l_runs.push((r.total_ms, r.coarse_ms, r.refine_ms));
+                    l_last = Some(r);
+                }
+                l_runs.sort_by(|x, y| x.0.total_cmp(&y.0));
+                let l_med = l_runs[l_runs.len() / 2];
+                let l_rep = l_last.unwrap();
+                let n_cmp = cpu_rep.matches.len().min(l_rep.matches.len());
+                let exact_ranks = (0..n_cmp)
+                    .filter(|&i| cpu_rep.matches[i].part_id == l_rep.matches[i].part_id)
+                    .count();
+                let cpu_set: std::collections::HashSet<&str> =
+                    cpu_rep.matches.iter().map(|m| m.part_id.as_str()).collect();
+                let shared = l_rep
+                    .matches
+                    .iter()
+                    .filter(|m| cpu_set.contains(m.part_id.as_str()))
+                    .count();
+                println!(
+                    "  Laminate (C99):   median={:.2} ms (coarse={:.2} ms, refine={:.2} ms) | parity vs CPU: {}/{} shared, {}/{} exact rank",
+                    l_med.0, l_med.1, l_med.2, shared, n_cmp, exact_ranks, n_cmp
+                );
+            }
+        }
+
+        #[cfg(feature = "laminate")]
+        Command::OptimizeAssembly {
+            atlas,
+            problem,
+            json_out,
+        } => {
+            let a = Atlas::open(&atlas)?;
+            let prob: AssemblyOptProblem = serde_json::from_str(
+                &fs::read_to_string(&problem)
+                    .with_context(|| format!("reading {}", problem.display()))?,
+            )?;
+            let rep = optimize_assembly(&a, &prob)?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!(
+                    "[{}] Optimized {} parts in {:.2} ms ({} outer iters, {} energy / {} VJP evals): energy {:.1} -> {:.1}",
+                    rep.backend,
+                    rep.parts.len(),
+                    rep.elapsed_ms,
+                    rep.outer_iters,
+                    rep.energy_evals,
+                    rep.vjp_evals,
+                    rep.initial_energy,
+                    rep.final_energy
+                );
+                for (i, p) in rep.parts.iter().enumerate() {
+                    println!(
+                        "  part #{i} {:8} score {:6.0} -> {:6.0} (good {:6.0}->{:6.0}, out {:5.0}->{:5.0}) | moved {:.2} LDU, {:.2} deg | {}",
+                        p.part_id,
+                        p.before_score,
+                        p.after_score,
+                        p.before_good,
+                        p.after_good,
+                        p.before_out,
+                        p.after_out,
+                        p.delta_translation_ldu,
+                        p.delta_rotation_deg,
+                        trunc_utf8(&p.desc, 42)
+                    );
+                }
+                for (i, s) in rep.sockets.iter().enumerate() {
+                    println!(
+                        "  socket #{i} (#{} <-> #{}) gap {:.2} -> {:.2} LDU | axis {:.2} -> {:.2} deg",
+                        s.part_a,
+                        s.part_b,
+                        s.before_gap_ldu,
+                        s.after_gap_ldu,
+                        s.before_axis_deg,
+                        s.after_axis_deg
+                    );
+                }
+            }
+        }
+
+        Command::Mcp { atlas, backend } => {
+            run_mcp_server(&atlas, backend)?;
+        }
+    }
+
+    Ok(())
+}
+
+const MAX_PREPARED_SURFACES: usize = 32;
+
+struct McpState {
+    surfaces: HashMap<String, Box<dyn PreparedSurface>>,
+    next_id: u64,
+}
+
+/// Persistent stateful JSON-RPC 2.0 MCP server over stdio keeping `Atlas`, `ComputeBackend`,
+/// and prepared surfaces hot across agent turns (implements `ping`, `-32700` parse errors,
+/// panic isolation, and `prepare_surface`/`search_prepared_surface`/`release_surface`).
+fn run_mcp_server(atlas_path: &PathBuf, choice: BackendChoice) -> Result<()> {
+    let atlas = Atlas::open(atlas_path)?;
+    let backend = make_backend(choice)?;
+    let mut state = McpState {
+        surfaces: HashMap::new(),
+        next_id: 1,
+    };
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let req: Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(e) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                });
+                writeln!(stdout, "{}", serde_json::to_string(&err_resp)?)?;
+                stdout.flush()?;
+                continue;
+            }
+        };
+        let id = req.get("id").cloned();
+        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+
+        let resp = match method {
+            "initialize" => json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "tenon", "version": env!("CARGO_PKG_VERSION") }
+            }),
+            "notifications/initialized" => continue,
+            "ping" => json!({}),
+            "tools/list" => json!({
+                "tools": [
+                    {
+                        "name": "atlas_info",
+                        "description": "Return active compute backend, loaded LEGO atlas stats, and prepared surface count.",
+                        "inputSchema": { "type": "object", "properties": {} }
+                    },
+                    {
+                        "name": "prepare_surface",
+                        "description": "Build and cache a 3D surface Voronoi grid (and upload to GPU) for repeated searches. Returns a surface_id.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "points": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 } },
+                                "normals": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 } },
+                                "cell": { "type": "number", "default": 4.0 },
+                                "pad": { "type": "number", "default": 48.0 }
+                            },
+                            "required": ["points", "normals"]
+                        }
+                    },
+                    {
+                        "name": "search_prepared_surface",
+                        "description": "Search catalog parts against a previously prepared surface_id (zero grid rebuild/upload).",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "surface_id": { "type": "string" },
+                                "anchors": { "type": "array" },
+                                "query": { "type": "object" }
+                            },
+                            "required": ["surface_id"]
+                        }
+                    },
+                    {
+                        "name": "release_surface",
+                        "description": "Release a cached prepared surface_id.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": { "surface_id": { "type": "string" } },
+                            "required": ["surface_id"]
+                        }
+                    },
+                    {
+                        "name": "search_surface",
+                        "description": "One-shot 3D surface search from points + normals using the hot CPU/Metal backend.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "points": { "type": "array" },
+                                "normals": { "type": "array" },
+                                "anchors": { "type": "array" },
+                                "query": { "type": "object" },
+                                "cell": { "type": "number" },
+                                "pad": { "type": "number" }
+                            },
+                            "required": ["points", "normals"]
+                        }
+                    },
+                    {
+                        "name": "search_outline",
+                        "description": "Search catalog parts matching a 2D polygon outline via Fourier descriptors and unclipped rotated IoU.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "polygon": { "type": "array" },
+                                "colors": { "type": "array" },
+                                "top": { "type": "integer" },
+                                "shortlist": { "type": "integer" },
+                                "angle_step_deg": { "type": "number" }
+                            },
+                            "required": ["polygon"]
+                        }
+                    },
+                    {
+                        "name": "check_model",
+                        "description": "Check an .ldr/.mpd LEGO model for potential overlaps and directional clean-room connectors.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "model_path": { "type": "string" },
+                                "tolerance_ldu": { "type": "number" }
+                            },
+                            "required": ["model_path"]
+                        }
+                    },
+                    {
+                        "name": "optimize_assembly",
+                        "description": "Jointly optimize 6-DOF poses of multiple coupled LEGO parts against target fairing surfaces, connector sockets, creases, and clearance constraints using Laminate @grad reverse-mode AD.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "surfaces": { "type": "array" },
+                                "parts": { "type": "array" },
+                                "sockets": { "type": "array" },
+                                "creases": { "type": "array" },
+                                "clearances": { "type": "array" },
+                                "config": { "type": "object" }
+                            },
+                            "required": ["surfaces", "parts"]
+                        }
+                    }
+                ]
+            }),
+            "tools/call" => {
+                let name = req
+                    .pointer("/params/name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let args = req
+                    .pointer("/params/arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let call_res = catch_unwind(AssertUnwindSafe(|| {
+                    dispatch_mcp_tool(&atlas, backend.as_ref(), &mut state, &name, args)
+                }));
+                match call_res {
+                    Ok(Ok(text)) => json!({ "content": [{ "type": "text", "text": text }] }),
+                    Ok(Err(e)) => {
+                        json!({ "isError": true, "content": [{ "type": "text", "text": e.to_string() }] })
+                    }
+                    Err(_) => {
+                        json!({ "isError": true, "content": [{ "type": "text", "text": "internal panic while running tool" }] })
+                    }
+                }
+            }
+            _ => json!({ "error": { "code": -32601, "message": format!("unknown method {method}") } }),
+        };
+
+        if let Some(id_val) = id {
+            let envelope = if resp.get("error").is_some() {
+                json!({ "jsonrpc": "2.0", "id": id_val, "error": resp["error"] })
+            } else {
+                json!({ "jsonrpc": "2.0", "id": id_val, "result": resp })
+            };
+            writeln!(stdout, "{}", serde_json::to_string(&envelope)?)?;
+            stdout.flush()?;
+        }
+    }
+    Ok(())
+}
+
+fn dispatch_mcp_tool(
+    atlas: &Atlas,
+    backend: &dyn ComputeBackend,
+    state: &mut McpState,
+    name: &str,
+    args: Value,
+) -> Result<String> {
+    match name {
+        "atlas_info" => Ok(serde_json::to_string_pretty(&json!({
+            "backend": backend.name(),
+            "part_count": atlas.parts().len(),
+            "has_colors": atlas.has_colors(),
+            "connectors": atlas.connectors().len(),
+            "prepared_surfaces": state.surfaces.len(),
+        }))?),
+        "prepare_surface" => {
+            if state.surfaces.len() >= MAX_PREPARED_SURFACES {
+                bail!("too many prepared surfaces (max {MAX_PREPARED_SURFACES}); call release_surface first");
+            }
+            let cell = args.get("cell").and_then(|v| v.as_f64()).unwrap_or(4.0) as f32;
+            let pad = args.get("pad").and_then(|v| v.as_f64()).unwrap_or(48.0) as f32;
+            let pts: Vec<[f32; 3]> = serde_json::from_value(
+                args.get("points").cloned().context("missing points")?,
+            )?;
+            let nrms: Vec<[f32; 3]> = serde_json::from_value(
+                args.get("normals").cloned().context("missing normals")?,
+            )?;
+            let prep = backend.prepare_surface(&pts, &nrms, cell, pad)?;
+            let build_ms = prep.grid().build_ms;
+            let sites = prep.grid().sites.len();
+            let dims = prep.grid().dims;
+            let sid = format!("surf_{}", state.next_id);
+            state.next_id += 1;
+            state.surfaces.insert(sid.clone(), prep);
+            Ok(serde_json::to_string(&json!({
+                "surface_id": sid,
+                "surface_build_ms": build_ms,
+                "dims": dims,
+                "compact_sites": sites
+            }))?)
+        }
+        "search_prepared_surface" => {
+            let sid = args
+                .get("surface_id")
+                .and_then(|v| v.as_str())
+                .context("missing surface_id")?;
+            let prep = state
+                .surfaces
+                .get(sid)
+                .with_context(|| format!("unknown surface_id `{sid}`"))?;
+            let mut query: SurfaceQuery = match args.get("query") {
+                Some(q) => serde_json::from_value(q.clone())?,
+                None => SurfaceQuery::default(),
+            };
+            if query.anchors.is_empty() {
+                if let Some(ancs) = args.get("anchors") {
+                    let specs: Vec<AnchorSpec> = serde_json::from_value(ancs.clone())?;
+                    for a in specs {
+                        match a {
+                            AnchorSpec::Full(anc) => query.anchors.push(anc),
+                            AnchorSpec::PosNormal { pos, normal } => {
+                                query.anchors.push(Anchor::from_normal(pos, normal)?);
+                            }
+                        }
+                    }
+                }
+            }
+            let rep = backend.search_surface(atlas, prep.as_ref(), &query)?;
+            Ok(serde_json::to_string(&json!({ "report": rep }))?)
+        }
+        "release_surface" => {
+            let sid = args
+                .get("surface_id")
+                .and_then(|v| v.as_str())
+                .context("missing surface_id")?;
+            let removed = state.surfaces.remove(sid).is_some();
+            Ok(serde_json::to_string(&json!({ "released": removed }))?)
+        }
+        "search_surface" => {
+            let cell = args.get("cell").and_then(|v| v.as_f64()).unwrap_or(4.0) as f32;
+            let pad = args.get("pad").and_then(|v| v.as_f64()).unwrap_or(48.0) as f32;
+            let input: SurfaceInput = serde_json::from_value(args)?;
+            let (pts, nrms, query) = input.into_parts()?;
+            let prep = backend.prepare_surface(&pts, &nrms, cell, pad)?;
+            let rep = backend.search_surface(atlas, prep.as_ref(), &query)?;
+            Ok(serde_json::to_string(&json!({
+                "surface_build_ms": prep.grid().build_ms,
+                "report": rep
+            }))?)
+        }
+        "search_outline" => {
+            let q: OutlineQuery = serde_json::from_value(args)?;
+            let rep = search_outline(atlas, &q);
+            Ok(serde_json::to_string(&rep)?)
+        }
+        "check_model" => {
+            let path = args
+                .get("model_path")
+                .and_then(|v| v.as_str())
+                .context("missing model_path")?;
+            let tol = args
+                .get("tolerance_ldu")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.35) as f32;
+            let placed = load_model(&PathBuf::from(path))?;
+            let rep = check_model(atlas, &placed, tol);
+            Ok(serde_json::to_string(&rep)?)
+        }
+        #[cfg(feature = "laminate")]
+        "optimize_assembly" => {
+            let prob: AssemblyOptProblem = serde_json::from_value(args)?;
+            let rep = optimize_assembly(atlas, &prob)?;
+            Ok(serde_json::to_string(&rep)?)
+        }
+        _ => bail!("unknown tool {name}"),
+    }
+}

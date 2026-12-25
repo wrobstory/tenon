@@ -1,0 +1,113 @@
+[
+  {
+    "id": "coarseScreen",
+    "title": "Coarse 6-DOF pose screening against a 2x2x2 Voronoi grid",
+    "tests": [
+      {
+        "in": [
+          [
+            {
+              "r0": { "x": 1.0, "y": 0.0, "z": 0.0 },
+              "r1": { "x": 0.0, "y": 1.0, "z": 0.0 },
+              "r2": { "x": 0.0, "y": 0.0, "z": 1.0 },
+              "t":  { "x": 0.0, "y": 0.0, "z": 0.0 },
+              "ptOff": 0, "ptLen": 3,
+              "tol": 4.0, "off2": 100.0, "halfPtArea": 5.0
+            }
+          ],
+          [
+            { "px": 0.5, "py": 1.0, "pz": 0.5, "nx": 0.0, "ny": 1.0, "nz": 0.0 },
+            { "px": 3.5, "py": 2.0, "pz": 0.5, "nx": 0.0, "ny": 1.0, "nz": 0.0 },
+            { "px": 0.5, "py": 9.0, "pz": 0.5, "nx": 0.0, "ny": 1.0, "nz": 0.0 }
+          ],
+          [0, 0, 0, 0, 0, 0, 0, 0],
+          [
+            { "px": 1.0, "py": 0.0, "pz": 1.0, "nx": 0.0, "ny": 1.0, "nz": 0.0 }
+          ],
+          { "ox": 0.0, "oy": 0.0, "oz": 0.0, "invCell": 0.25, "nx": 2, "ny": 2, "nz": 2 }
+        ],
+        "out": [10.0]
+      }
+    ],
+    "grad_skip": true,
+    "grad_skip_reason": "non-differentiable step indicator kernel"
+  },
+  {
+    "id": "fineScore",
+    "title": "Fine 256-point surface scoring with protrusion penalty",
+    "tests": [
+      {
+        "in": [
+          [
+            {
+              "r0": { "x": 1.0, "y": 0.0, "z": 0.0 },
+              "r1": { "x": 0.0, "y": 1.0, "z": 0.0 },
+              "r2": { "x": 0.0, "y": 0.0, "z": 1.0 },
+              "t":  { "x": 0.0, "y": 0.0, "z": 0.0 },
+              "ptOff": 0, "ptLen": 3,
+              "tol": 4.0, "off2": 100.0, "outPen": 0.8, "halfPtArea": 5.0
+            }
+          ],
+          [
+            { "px": 0.5, "py": 1.0, "pz": 0.5, "nx": 0.0, "ny": 1.0, "nz": 0.0 },
+            { "px": 3.5, "py": 2.0, "pz": 0.5, "nx": 0.0, "ny": 1.0, "nz": 0.0 },
+            { "px": 0.5, "py": 9.0, "pz": 0.5, "nx": 0.0, "ny": 1.0, "nz": 0.0 }
+          ],
+          [0, 0, 0, 0, 0, 0, 0, 0],
+          [
+            { "px": 1.0, "py": 0.0, "pz": 1.0, "nx": 0.0, "ny": 1.0, "nz": 0.0 }
+          ],
+          { "ox": 0.0, "oy": 0.0, "oz": 0.0, "invCell": 0.25, "nx": 2, "ny": 2, "nz": 2 }
+        ],
+        "out": [{ "score": 6.0, "good": 10.0, "out": 5.0 }]
+      }
+    ],
+    "grad_skip": true,
+    "grad_skip_reason": "non-differentiable step indicator kernel"
+  },
+  {
+    "id": "assemblyEnergy",
+    "title": "Differentiable 2-part assembly energy (surface + protrusion + socket + crease + clearance + prior)",
+    "grad_active": [true, false, false, false, false, false, false],
+    "tests": [
+      {
+        "in": [
+          [
+            { "rx": 0.0, "ry": 0.0, "rz": 0.0, "tx": 0.5, "ty": 2.5, "tz": -0.3 },
+            { "rx": 0.12, "ry": -0.08, "rz": 0.05, "tx": 21.0, "ty": -1.2, "tz": 0.4 }
+          ],
+          [
+            { "rx": 0.0, "ry": 0.0, "rz": 0.0, "tx": 0.0, "ty": 0.0, "tz": 0.0 },
+            { "rx": 0.0, "ry": 0.0, "rz": 0.0, "tx": 20.0, "ty": 0.0, "tz": 0.0 }
+          ],
+          [
+            { "partIdx": 0, "lx": -5.0, "ly": 0.0, "lz": 0.0, "lnx": 0.0, "lny": 1.0, "lnz": 0.0, "sx": -4.5, "sy": 0.0, "sz": 0.0, "snx": 0.0, "sny": 1.0, "snz": 0.0, "weight": 1.0 },
+            { "partIdx": 0, "lx":  5.0, "ly": 1.5, "lz": 2.0, "lnx": 0.0, "lny": 1.0, "lnz": 0.0, "sx":  5.5, "sy": 0.0, "sz": 2.0, "snx": 0.0, "sny": 1.0, "snz": 0.0, "weight": 1.0 },
+            { "partIdx": 1, "lx": -4.0, "ly": 0.0, "lz": 1.0, "lnx": 0.0, "lny": 1.0, "lnz": 0.0, "sx": 17.0, "sy": 0.2, "sz": 1.2, "snx": 0.0, "sny": 1.0, "snz": 0.0, "weight": 1.0 },
+            { "partIdx": 1, "lx":  4.0, "ly": 2.0, "lz": -1.0, "lnx": 0.0, "lny": 1.0, "lnz": 0.0, "sx": 25.0, "sy": 0.0, "sz": -0.8, "snx": 0.0, "sny": 1.0, "snz": 0.0, "weight": 1.0 }
+          ],
+          [
+            {
+              "partA": 0, "ax": 10.0, "ay": 0.0, "az": 0.0, "anx": 1.0, "any": 0.0, "anz": 0.0,
+              "partB": 1, "bx": -10.0, "by": 0.0, "bz": 0.0, "bnx": -1.0, "bny": 0.0, "bnz": 0.0,
+              "posWeight": 2.0, "axisWeight": 50.0
+            }
+          ],
+          [
+            { "partIdx": 0, "lx": 0.0, "ly": 0.0, "lz": 0.0, "tx": 0.0, "ty": 0.0, "tz": 0.0, "weight": 0.5 },
+            { "partIdx": 1, "lx": 0.0, "ly": 0.0, "lz": 0.0, "tx": 20.0, "ty": 0.0, "tz": 0.0, "weight": 0.5 }
+          ],
+          [
+            {
+              "partA": 0, "ax": 8.0, "ay": 0.0, "az": 0.0,
+              "partB": 1, "bx": -8.0, "by": 0.0, "bz": 0.0,
+              "minDist": 6.0, "weight": 3.0
+            }
+          ],
+          { "huberDelta": 3.0, "outMargin": 1.5, "outWeight": 2.5, "normWeight": 40.0, "regWeight": 0.01 }
+        ],
+        "out": 70.88726626728924
+      }
+    ]
+  }
+]

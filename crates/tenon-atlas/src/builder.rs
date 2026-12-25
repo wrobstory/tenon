@@ -1,0 +1,845 @@
+//! Offline parallel builder for `parts.atlas` v2 (atomic temp-file publish, compact 16B skins,
+//! stud-excluded collision boxes, scale-aware normal-checked symmetry, and fixed Fourier descriptors).
+
+use crate::{
+    ATLAS_MAGIC, ATLAS_VERSION, AtlasHeader, COARSE_POINTS_PER_PART, ConnectorRecord,
+    FINE_POINTS_PER_PART, FLAG_HAS_COLORS, FLAG_LITTLE_ENDIAN, LocalAabb, OUTLINE_FOURIER_BINS,
+    OutlineView, PartRecord, SkinPoint, encode_oct_normal,
+};
+use anyhow::{Context, Result};
+use tenon_ldraw::{LDrawLibrary, PartGeometry, RebrickableColors, Triangle};
+use bytemuck::{Pod, bytes_of, cast_slice};
+use glam::{Vec2, Vec3};
+use rayon::prelude::*;
+use regex::Regex;
+use rustfft::{FftPlanner, num_complex::Complex};
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::Path;
+use std::sync::Arc;
+
+/// Configuration for building an atlas.
+#[derive(Debug, Clone)]
+pub struct BuildConfig {
+    /// Exclude stickers, patterns, minifigs, Duplo, etc. by default.
+    pub skip_non_structural: bool,
+    /// Only include canonical numeric part IDs matching `^\d+[a-z]?$`.
+    pub canonical_ids_only: bool,
+    /// Minimum bounding-box max extent in LDU to include.
+    pub min_extent: f32,
+    /// Maximum bounding-box max extent in LDU to include.
+    pub max_extent: f32,
+}
+
+impl Default for BuildConfig {
+    fn default() -> Self {
+        Self {
+            skip_non_structural: true,
+            canonical_ids_only: true,
+            min_extent: 8.0,
+            max_extent: 640.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BuildStats {
+    pub scanned_parts: usize,
+    pub baked_parts: usize,
+    pub total_coarse_points: usize,
+    pub total_fine_points: usize,
+    pub total_connectors: usize,
+    pub output_bytes: u64,
+}
+
+struct BakedPart {
+    id: String,
+    desc: String,
+    colors: Vec<u16>,
+    bbox_min: [f32; 3],
+    bbox_max: [f32; 3],
+    total_area: f32,
+    max_extent: f32,
+    mid_extent: f32,
+    axis_area: [f32; 3],
+    sym_flags: u32,
+    coarse: Vec<SkinPoint>,
+    fine: Vec<SkinPoint>,
+    outlines: [OutlineView; 3],
+    connectors: Vec<ConnectorRecord>,
+    boxes: Vec<LocalAabb>,
+}
+
+const SKIP_PATTERN: &str = concat!(
+    r"(?i)Pattern|Sticker|Minifig|Duplo|Quatro|Baseplate|Fabuland|Znap|Primo|Scala|",
+    r"Figure|Train Track|Animal|Plant|Electric|Flag|Mursten|Modulex|Constraction Head|",
+    r"Belville|Clikits|Homemaker|Hero Factory|Bionicle"
+);
+
+/// Compile an LDraw library (+ optional Rebrickable colors) into a binary `parts.atlas`,
+/// writing atomically via a temporary file + `sync_all` + `rename` so live `mmap` readers never SIGBUS.
+pub fn build_atlas<P: AsRef<Path>>(
+    lib: &LDrawLibrary,
+    rebrickable: Option<&RebrickableColors>,
+    out_path: P,
+    cfg: &BuildConfig,
+) -> Result<BuildStats> {
+    let id_re = Regex::new(r"^\d+[a-z]?$")?;
+    let skip_re = Regex::new(SKIP_PATTERN)?;
+
+    let candidate_ids: Vec<String> = lib
+        .part_ids()
+        .iter()
+        .filter(|id| !cfg.canonical_ids_only || id_re.is_match(id))
+        .cloned()
+        .collect();
+    let scanned_parts = candidate_ids.len();
+
+    let mut planner = FftPlanner::<f32>::new();
+    let fft64 = planner.plan_fft_forward(64);
+
+    let mut baked: Vec<BakedPart> = candidate_ids
+        .par_iter()
+        .filter_map(|id| {
+            // Check RAW title so `~Moved to` stubs and `~`/`=`/`_` subparts are cleanly excluded!
+            let raw = lib.raw_title(id)?;
+            if raw.starts_with('~') || raw.starts_with('=') || raw.starts_with('_') {
+                return None;
+            }
+            if cfg.skip_non_structural && skip_re.is_match(&raw) {
+                return None;
+            }
+            let geom = lib.load_part(id)?;
+            bake_part(&geom, rebrickable, cfg, Arc::clone(&fft64))
+        })
+        .collect();
+
+    baked.sort_by(|a, b| a.id.cmp(&b.id));
+
+    let mut parts: Vec<PartRecord> = Vec::with_capacity(baked.len());
+    let mut strings: Vec<u8> = Vec::new();
+    let mut coarse_pts: Vec<SkinPoint> = Vec::with_capacity(baked.len() * COARSE_POINTS_PER_PART);
+    let mut fine_pts: Vec<SkinPoint> = Vec::with_capacity(baked.len() * FINE_POINTS_PER_PART);
+    let mut outlines: Vec<OutlineView> = Vec::with_capacity(baked.len() * 3);
+    let mut conns: Vec<ConnectorRecord> = Vec::new();
+    let mut boxes: Vec<LocalAabb> = Vec::new();
+    let mut color_ovf: Vec<u16> = Vec::new();
+
+    for bp in &baked {
+        let id_off = strings.len() as u32;
+        strings.extend_from_slice(bp.id.as_bytes());
+        let id_len = bp.id.len() as u32;
+
+        let desc_off = strings.len() as u32;
+        strings.extend_from_slice(bp.desc.as_bytes());
+        let desc_len = bp.desc.len() as u32;
+
+        let coarse_off = coarse_pts.len() as u32;
+        let coarse_len = bp.coarse.len() as u32;
+        coarse_pts.extend_from_slice(&bp.coarse);
+
+        let fine_off = fine_pts.len() as u32;
+        let fine_len = bp.fine.len() as u32;
+        fine_pts.extend_from_slice(&bp.fine);
+
+        let outline_idx = outlines.len() as u32;
+        outlines.extend_from_slice(&bp.outlines);
+
+        let conn_off = conns.len() as u32;
+        let conn_len = bp.connectors.len() as u32;
+        conns.extend_from_slice(&bp.connectors);
+
+        let box_off = boxes.len() as u32;
+        let box_len = bp.boxes.len() as u32;
+        boxes.extend_from_slice(&bp.boxes);
+
+        let mut color_bits = [0u64; 4];
+        let color_ovf_off = color_ovf.len() as u32;
+        for &cid in &bp.colors {
+            if cid < 256 {
+                color_bits[(cid as usize) >> 6] |= 1u64 << ((cid as usize) & 63);
+            } else {
+                color_ovf.push(cid);
+            }
+        }
+        let color_ovf_len = color_ovf.len() as u32 - color_ovf_off;
+
+        parts.push(PartRecord {
+            color_bits,
+            bbox_min: bp.bbox_min,
+            total_area: bp.total_area,
+            bbox_max: bp.bbox_max,
+            max_extent: bp.max_extent,
+            axis_area: bp.axis_area,
+            mid_extent: bp.mid_extent,
+            id_off,
+            id_len,
+            desc_off,
+            desc_len,
+            coarse_off,
+            coarse_len,
+            fine_off,
+            fine_len,
+            outline_idx,
+            conn_off,
+            conn_len,
+            box_off,
+            box_len,
+            color_ovf_off,
+            color_ovf_len,
+            sym_flags: bp.sym_flags,
+        });
+    }
+
+    let align64 = |v: u64| (v + 63) & !63;
+    let mut cursor = align64(std::mem::size_of::<AtlasHeader>() as u64);
+
+    let parts_off = cursor;
+    cursor = align64(cursor + (parts.len() * std::mem::size_of::<PartRecord>()) as u64);
+
+    let strings_off = cursor;
+    cursor = align64(cursor + strings.len() as u64);
+
+    let coarse_off = cursor;
+    cursor = align64(cursor + (coarse_pts.len() * std::mem::size_of::<SkinPoint>()) as u64);
+
+    let fine_off = cursor;
+    cursor = align64(cursor + (fine_pts.len() * std::mem::size_of::<SkinPoint>()) as u64);
+
+    let outlines_off = cursor;
+    cursor = align64(cursor + (outlines.len() * std::mem::size_of::<OutlineView>()) as u64);
+
+    let conns_off = cursor;
+    cursor = align64(cursor + (conns.len() * std::mem::size_of::<ConnectorRecord>()) as u64);
+
+    let boxes_off = cursor;
+    cursor = align64(cursor + (boxes.len() * std::mem::size_of::<LocalAabb>()) as u64);
+
+    let color_ovf_off = cursor;
+    let total_size = align64(cursor + (color_ovf.len() * std::mem::size_of::<u16>()) as u64);
+
+    let mut flags = FLAG_LITTLE_ENDIAN;
+    if rebrickable.is_some_and(|r| !r.is_empty()) {
+        flags |= FLAG_HAS_COLORS;
+    }
+
+    let header = AtlasHeader {
+        magic: ATLAS_MAGIC,
+        version: ATLAS_VERSION,
+        part_count: parts.len() as u32,
+        flags,
+        parts_off,
+        parts_len: parts.len() as u64,
+        strings_off,
+        strings_len: strings.len() as u64,
+        coarse_off,
+        coarse_len: coarse_pts.len() as u64,
+        fine_off,
+        fine_len: fine_pts.len() as u64,
+        outlines_off,
+        outlines_len: outlines.len() as u64,
+        conns_off,
+        conns_len: conns.len() as u64,
+        boxes_off,
+        boxes_len: boxes.len() as u64,
+        color_ovf_off,
+        color_ovf_len: color_ovf.len() as u64,
+    };
+
+    let out_path = out_path.as_ref();
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    // Atomic publish: write to sibling temp file, fsync, then rename so active mmap readers never SIGBUS
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        out_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("parts.atlas"),
+        std::process::id()
+    );
+    let tmp_path = out_path.with_file_name(tmp_name);
+    {
+        let file = File::create(&tmp_path)
+            .with_context(|| format!("creating temp atlas {}", tmp_path.display()))?;
+        let mut w = BufWriter::new(file);
+        let mut pos: u64 = 0;
+
+        write_padded(&mut w, &mut pos, bytes_of(&header), parts_off)?;
+        write_slice_padded(&mut w, &mut pos, &parts, strings_off)?;
+        write_padded(&mut w, &mut pos, &strings, coarse_off)?;
+        write_slice_padded(&mut w, &mut pos, &coarse_pts, fine_off)?;
+        write_slice_padded(&mut w, &mut pos, &fine_pts, outlines_off)?;
+        write_slice_padded(&mut w, &mut pos, &outlines, conns_off)?;
+        write_slice_padded(&mut w, &mut pos, &conns, boxes_off)?;
+        write_slice_padded(&mut w, &mut pos, &boxes, color_ovf_off)?;
+        write_slice_padded(&mut w, &mut pos, &color_ovf, total_size)?;
+        w.flush()?;
+        w.into_inner()?.sync_all()?;
+    }
+    fs::rename(&tmp_path, out_path)
+        .with_context(|| format!("atomically publishing {}", out_path.display()))?;
+
+    Ok(BuildStats {
+        scanned_parts,
+        baked_parts: parts.len(),
+        total_coarse_points: coarse_pts.len(),
+        total_fine_points: fine_pts.len(),
+        total_connectors: conns.len(),
+        output_bytes: total_size,
+    })
+}
+
+fn write_padded(w: &mut BufWriter<File>, pos: &mut u64, data: &[u8], next_off: u64) -> Result<()> {
+    w.write_all(data)?;
+    *pos += data.len() as u64;
+    if next_off > *pos {
+        let pad = (next_off - *pos) as usize;
+        static ZEROS: [u8; 64] = [0u8; 64];
+        let mut rem = pad;
+        while rem > 0 {
+            let chunk = rem.min(ZEROS.len());
+            w.write_all(&ZEROS[..chunk])?;
+            rem -= chunk;
+        }
+        *pos = next_off;
+    }
+    Ok(())
+}
+
+fn write_slice_padded<T: Pod>(
+    w: &mut BufWriter<File>,
+    pos: &mut u64,
+    slice: &[T],
+    next_off: u64,
+) -> Result<()> {
+    write_padded(w, pos, cast_slice(slice), next_off)
+}
+
+fn bake_part(
+    geom: &PartGeometry,
+    rebrickable: Option<&RebrickableColors>,
+    cfg: &BuildConfig,
+    fft64: Arc<dyn rustfft::Fft<f32>>,
+) -> Option<BakedPart> {
+    if geom.triangles.is_empty() {
+        return None;
+    }
+
+    let mut valid_tris: Vec<(&Triangle, Vec3, f32)> = Vec::with_capacity(geom.triangles.len());
+    let mut bmin = Vec3::splat(f32::INFINITY);
+    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+    let mut total_area = 0.0f32;
+    let mut axis_area = [0.0f32; 3];
+
+    for t in &geom.triangles {
+        let n_raw = (t.v1 - t.v0).cross(t.v2 - t.v0);
+        let len = n_raw.length();
+        if len <= 0.5 || !len.is_finite() {
+            continue;
+        }
+        let area = 0.5 * len;
+        let n = n_raw / len;
+        total_area += area;
+        if n.x.abs() > 0.5 {
+            axis_area[0] += area;
+        }
+        if n.y.abs() > 0.5 {
+            axis_area[1] += area;
+        }
+        if n.z.abs() > 0.5 {
+            axis_area[2] += area;
+        }
+        bmin = bmin.min(t.v0).min(t.v1).min(t.v2);
+        bmax = bmax.max(t.v0).max(t.v1).max(t.v2);
+        valid_tris.push((t, n, area));
+    }
+
+    if valid_tris.is_empty() || total_area < 10.0 {
+        return None;
+    }
+
+    let ext = bmax - bmin;
+    let mut sorted_ext = [ext.x, ext.y, ext.z];
+    sorted_ext.sort_by(|a, b| a.total_cmp(b));
+    let max_extent = sorted_ext[2];
+    let mid_extent = sorted_ext[1];
+    if max_extent < cfg.min_extent || max_extent > cfg.max_extent {
+        return None;
+    }
+
+    let mut cdf = Vec::with_capacity(valid_tris.len());
+    let mut acc = 0.0f32;
+    for &(_, _, a) in &valid_tris {
+        acc += a;
+        cdf.push(acc);
+    }
+
+    let seed = fnv1a_64(geom.part_id.as_bytes());
+    let fine = sample_stratified(
+        &valid_tris,
+        &cdf,
+        total_area,
+        FINE_POINTS_PER_PART,
+        seed ^ 0x9E37_79B9_7F4A_7C15,
+    );
+    let coarse = sample_stratified(
+        &valid_tris,
+        &cdf,
+        total_area,
+        COARSE_POINTS_PER_PART,
+        seed ^ 0xBF58_476D_1CE4_E5B9,
+    );
+
+    let center = 0.5 * (bmin + bmax);
+    let mut sym_flags = compute_symmetry_flags(&fine, center, ext);
+    if geom.bfc_certified {
+        sym_flags |= 1u32 << 3;
+    }
+
+    let outlines = [
+        bake_outline_view(&geom.triangles, Vec3::X, Vec3::Z, &fft64),
+        bake_outline_view(&geom.triangles, Vec3::Z, Vec3::Y, &fft64),
+        bake_outline_view(&geom.triangles, Vec3::X, Vec3::Y, &fft64),
+    ];
+
+    let connectors: Vec<ConnectorRecord> = geom
+        .connectors
+        .iter()
+        .map(|c| ConnectorRecord {
+            pos: c.pos.to_array(),
+            kind: c.kind as u32,
+            axis: c.axis.to_array(),
+            radius: c.radius,
+        })
+        .collect();
+
+    let boxes = build_collision_boxes(&valid_tris, bmin, bmax);
+
+    let colors = rebrickable
+        .map(|r| r.colors_for(&geom.part_id))
+        .unwrap_or_default();
+
+    Some(BakedPart {
+        id: geom.part_id.clone(),
+        desc: geom.description.clone(),
+        colors,
+        bbox_min: bmin.to_array(),
+        bbox_max: bmax.to_array(),
+        total_area,
+        max_extent,
+        mid_extent,
+        axis_area,
+        sym_flags,
+        coarse,
+        fine,
+        outlines,
+        connectors,
+        boxes,
+    })
+}
+
+fn sample_stratified(
+    tris: &[(&Triangle, Vec3, f32)],
+    cdf: &[f32],
+    total_area: f32,
+    count: usize,
+    seed: u64,
+) -> Vec<SkinPoint> {
+    let mut rng = fastrand::Rng::with_seed(seed);
+    let mut out = Vec::with_capacity(count);
+    let step = total_area / (count as f32);
+
+    for k in 0..count {
+        let target = ((k as f32) + rng.f32()) * step;
+        let idx = cdf
+            .partition_point(|&v| v < target)
+            .min(tris.len().saturating_sub(1));
+        let (t, n, _) = tris[idx];
+        let mut u = rng.f32();
+        let mut v = rng.f32();
+        if u + v > 1.0 {
+            u = 1.0 - u;
+            v = 1.0 - v;
+        }
+        let p = t.v0 + u * (t.v1 - t.v0) + v * (t.v2 - t.v0);
+        out.push(SkinPoint {
+            pos: p.to_array(),
+            normal_oct: encode_oct_normal(n),
+        });
+    }
+    out
+}
+
+/// Scale-aware, normal-checked 3-axis mirror symmetry.
+///
+/// Requires BOTH position and reflected normal agreement (prevents thin asymmetric shells and
+/// stud-top / hollow-bottom bricks like `3001` from passing symmetry along their asymmetric axis).
+fn compute_symmetry_flags(pts: &[SkinPoint], center: Vec3, ext: Vec3) -> u32 {
+    let centered: Vec<(Vec3, Vec3)> = pts
+        .iter()
+        .map(|p| (Vec3::from_array(p.pos) - center, p.normal()))
+        .collect();
+    let n = centered.len();
+    if n < 8 {
+        return 0;
+    }
+    let p90_idx = (((n as f32) * 0.90).floor() as usize).min(n - 1);
+    let mut dists = vec![0.0f32; n];
+    let mut flags = 0u32;
+
+    for axis in 0..3 {
+        // Scale threshold to the part's extent along this axis (max 6.0 LDU, never looser than 20% of axis extent)
+        let tol = (0.20 * ext[axis]).clamp(1.5, 6.0);
+        let tol2 = tol * tol;
+
+        for (i, &(v, nv)) in centered.iter().enumerate() {
+            let mut m = v;
+            m[axis] = -m[axis];
+            let mut mn = nv;
+            mn[axis] = -mn[axis];
+
+            let mut best = f32::INFINITY;
+            for &(other, on) in &centered {
+                // Require reflected normal compatibility (unsigned because uncertified parts can flip winding)
+                if mn.dot(on).abs() < 0.70 {
+                    continue;
+                }
+                let d2 = m.distance_squared(other);
+                if d2 < best {
+                    best = d2;
+                }
+            }
+            dists[i] = best;
+        }
+        dists.select_nth_unstable_by(p90_idx, |a, b| a.total_cmp(b));
+        if dists[p90_idx] <= tol2 {
+            flags |= 1u32 << axis;
+        }
+    }
+    flags
+}
+
+/// Rasterize a 64x64 binary silhouette mask (pixel-center test) and compute orientation-invariant
+/// PCA aspect ratio + DC-normalized radial Fourier descriptor with interpolated angular bins.
+fn bake_outline_view(
+    tris: &[Triangle],
+    u_axis: Vec3,
+    v_axis: Vec3,
+    fft64: &Arc<dyn rustfft::Fft<f32>>,
+) -> OutlineView {
+    let mut min2 = Vec2::splat(f32::INFINITY);
+    let mut max2 = Vec2::splat(f32::NEG_INFINITY);
+    let mut proj: Vec<[Vec2; 3]> = Vec::with_capacity(tris.len());
+
+    for t in tris {
+        let p0 = Vec2::new(t.v0.dot(u_axis), t.v0.dot(v_axis));
+        let p1 = Vec2::new(t.v1.dot(u_axis), t.v1.dot(v_axis));
+        let p2 = Vec2::new(t.v2.dot(u_axis), t.v2.dot(v_axis));
+        min2 = min2.min(p0).min(p1).min(p2);
+        max2 = max2.max(p0).max(p1).max(p2);
+        proj.push([p0, p1, p2]);
+    }
+
+    let center = 0.5 * (min2 + max2);
+    let ext = (max2 - min2).max(Vec2::splat(1.0));
+    let half_extent = 0.5 * ext.x.max(ext.y) * 1.04;
+    let step = (2.0 * half_extent) / 64.0;
+    let inv_step = 1.0 / step;
+
+    let mut mask = [0u64; 64];
+    for [a, b, c] in &proj {
+        let q0 = (*a - center) * inv_step + Vec2::splat(32.0);
+        let q1 = (*b - center) * inv_step + Vec2::splat(32.0);
+        let q2 = (*c - center) * inv_step + Vec2::splat(32.0);
+        raster_triangle_64(q0, q1, q2, &mut mask);
+    }
+
+    let (filled, cx, cy, aspect) = mask_moments(&mask);
+    let area = (filled as f32) * step * step;
+    let box_area = ext.x * ext.y;
+    let solidity = (area / box_area).clamp(0.0, 1.0);
+    let fourier = radial_fourier_descriptor(&mask, cx, cy, fft64);
+
+    OutlineView {
+        mask,
+        fourier,
+        area,
+        half_extent,
+        aspect,
+        solidity,
+        centroid_x: cx,
+        centroid_y: cy,
+    }
+}
+
+/// Compute filled pixel count, centroid `(cx, cy)`, and rotation-invariant PCA aspect ratio
+/// (`sqrt(lambda_min / lambda_max)`) of a 64x64 binary mask.
+pub fn mask_moments(mask: &[u64; 64]) -> (u32, f32, f32, f32) {
+    let mut filled = 0u32;
+    let mut sx = 0.0f32;
+    let mut sy = 0.0f32;
+    for (y, &row) in mask.iter().enumerate() {
+        let mut r = row;
+        while r != 0 {
+            let x = r.trailing_zeros() as usize;
+            filled += 1;
+            sx += x as f32 + 0.5;
+            sy += y as f32 + 0.5;
+            r &= r - 1;
+        }
+    }
+    if filled == 0 {
+        return (0, 32.0, 32.0, 1.0);
+    }
+    let inv = 1.0 / (filled as f32);
+    let cx = sx * inv;
+    let cy = sy * inv;
+    let mut cxx = 0.0f32;
+    let mut cyy = 0.0f32;
+    let mut cxy = 0.0f32;
+    for (y, &row) in mask.iter().enumerate() {
+        let dy = (y as f32 + 0.5) - cy;
+        let mut r = row;
+        while r != 0 {
+            let x = r.trailing_zeros() as usize;
+            let dx = (x as f32 + 0.5) - cx;
+            cxx += dx * dx;
+            cyy += dy * dy;
+            cxy += dx * dy;
+            r &= r - 1;
+        }
+    }
+    let tr = cxx + cyy;
+    let disc = ((cxx - cyy) * (cxx - cyy) + 4.0 * cxy * cxy).sqrt();
+    let lam_max = (0.5 * (tr + disc)).max(1e-6);
+    let lam_min = (0.5 * (tr - disc)).max(0.0);
+    let aspect = (lam_min / lam_max).sqrt().clamp(0.0, 1.0);
+    (filled, cx, cy, aspect)
+}
+
+pub fn raster_triangle_64(a: Vec2, b: Vec2, c: Vec2, mask: &mut [u64; 64]) {
+    let min_x = a.x.min(b.x).min(c.x).floor().clamp(0.0, 63.0) as usize;
+    let max_x = a.x.max(b.x).max(c.x).ceil().clamp(0.0, 63.0) as usize;
+    let min_y = a.y.min(b.y).min(c.y).floor().clamp(0.0, 63.0) as usize;
+    let max_y = a.y.max(b.y).max(c.y).ceil().clamp(0.0, 63.0) as usize;
+
+    let e0 = b - a;
+    let e1 = c - b;
+    let e2 = a - c;
+    let area2 = e0.perp_dot(c - a);
+    if area2.abs() < 1e-4 {
+        for p in [a, b, c] {
+            let ix = p.x.floor() as i32;
+            let iy = p.y.floor() as i32;
+            if (0..64).contains(&ix) && (0..64).contains(&iy) {
+                mask[iy as usize] |= 1u64 << (ix as usize);
+            }
+        }
+        return;
+    }
+    let sign = if area2 > 0.0 { 1.0 } else { -1.0 };
+
+    for y in min_y..=max_y {
+        let py = y as f32 + 0.5;
+        let mut row = mask[y];
+        for x in min_x..=max_x {
+            let p = Vec2::new(x as f32 + 0.5, py);
+            let w0 = e0.perp_dot(p - a) * sign;
+            let w1 = e1.perp_dot(p - b) * sign;
+            let w2 = e2.perp_dot(p - c) * sign;
+            if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
+                row |= 1u64 << x;
+            }
+        }
+        mask[y] = row;
+    }
+}
+
+/// Compute rotation-, translation-, and scale-invariant radial FFT magnitude descriptor from a 64x64 mask.
+/// Interpolates empty angular bins, divides by DC (`|F_0|`), drops DC, and L2-normalizes harmonics 1..32.
+pub fn radial_fourier_descriptor(
+    mask: &[u64; 64],
+    cx: f32,
+    cy: f32,
+    fft64: &Arc<dyn rustfft::Fft<f32>>,
+) -> [f32; OUTLINE_FOURIER_BINS] {
+    let mut radii = [0.0f32; 64];
+    let mut has = [false; 64];
+    for (y, &row) in mask.iter().enumerate() {
+        let mut r = row;
+        while r != 0 {
+            let x = r.trailing_zeros() as usize;
+            let dx = (x as f32 + 0.5) - cx;
+            let dy = (y as f32 + 0.5) - cy;
+            let dist = dx.hypot(dy);
+            let ang = dy.atan2(dx);
+            let bin = (((ang + std::f32::consts::PI) / std::f32::consts::TAU) * 64.0).floor()
+                as usize
+                & 63;
+            if !has[bin] || dist > radii[bin] {
+                radii[bin] = dist;
+                has[bin] = true;
+            }
+            r &= r - 1;
+        }
+    }
+
+    // Linearly interpolate any empty angular bins cyclically around the circle
+    if has.iter().any(|&h| h) && has.iter().any(|&h| !h) {
+        let orig = radii;
+        for i in 0..64 {
+            if has[i] {
+                continue;
+            }
+            let mut d_prev = 1usize;
+            while d_prev < 64 && !has[(i + 64 - d_prev) & 63] {
+                d_prev += 1;
+            }
+            let mut d_next = 1usize;
+            while d_next < 64 && !has[(i + d_next) & 63] {
+                d_next += 1;
+            }
+            let r_prev = orig[(i + 64 - d_prev) & 63];
+            let r_next = orig[(i + d_next) & 63];
+            let t = (d_prev as f32) / ((d_prev + d_next) as f32);
+            radii[i] = r_prev + t * (r_next - r_prev);
+        }
+    }
+
+    let mut buf: Vec<Complex<f32>> = radii.iter().map(|&r| Complex::new(r, 0.0)).collect();
+    fft64.process(&mut buf);
+
+    let dc = buf[0].norm().max(1e-6);
+    let mut desc = [0.0f32; OUTLINE_FOURIER_BINS];
+    let mut norm2 = 0.0f32;
+    // Harmonics 1..=32 (drop DC so non-circular shape features dominate!)
+    for k in 0..OUTLINE_FOURIER_BINS {
+        let m = buf[k + 1].norm() / dc;
+        desc[k] = m;
+        norm2 += m * m;
+    }
+    if norm2 > 1e-12 {
+        let inv = norm2.sqrt().recip();
+        for v in &mut desc {
+            *v *= inv;
+        }
+    }
+    desc
+}
+
+/// Build stud-excluded tight sub-AABBs by clipping non-stud triangles to each occupied octant
+/// (prevents spanning wall triangles from blowing up octants and prevents stud tips from
+/// triggering false 3.3 LDU overlaps on normally stacked bricks!).
+fn build_collision_boxes(
+    tris: &[(&Triangle, Vec3, f32)],
+    bmin: Vec3,
+    bmax: Vec3,
+) -> Vec<LocalAabb> {
+    // Recompute non-stud bounding box so stud tips (y < 0) don't protrude into upper bricks!
+    let mut smin = Vec3::splat(f32::INFINITY);
+    let mut smax = Vec3::splat(f32::NEG_INFINITY);
+    let mut non_stud_count = 0usize;
+    for &(t, _, _) in tris {
+        if !t.is_stud {
+            non_stud_count += 1;
+            smin = smin.min(t.v0).min(t.v1).min(t.v2);
+            smax = smax.max(t.v0).max(t.v1).max(t.v2);
+        }
+    }
+    let use_all = non_stud_count == 0;
+    if use_all {
+        smin = bmin;
+        smax = bmax;
+    }
+
+    let center = 0.5 * (smin + smax);
+    let mut oct_min = [Vec3::splat(f32::INFINITY); 8];
+    let mut oct_max = [Vec3::splat(f32::NEG_INFINITY); 8];
+    let mut oct_has = [false; 8];
+
+    // Precompute each octant's spatial bounds for clipping spanning triangles
+    let oct_bounds: [(Vec3, Vec3); 8] = std::array::from_fn(|i| {
+        let lo = Vec3::new(
+            if (i & 1) == 0 { smin.x } else { center.x },
+            if (i & 2) == 0 { smin.y } else { center.y },
+            if (i & 4) == 0 { smin.z } else { center.z },
+        );
+        let hi = Vec3::new(
+            if (i & 1) == 0 { center.x } else { smax.x },
+            if (i & 2) == 0 { center.y } else { smax.y },
+            if (i & 4) == 0 { center.z } else { smax.z },
+        );
+        (lo, hi)
+    });
+
+    for &(t, _, _) in tris {
+        if !use_all && t.is_stud {
+            continue;
+        }
+        let tmin = t.v0.min(t.v1).min(t.v2);
+        let tmax = t.v0.max(t.v1).max(t.v2);
+        for i in 0..8 {
+            let (olo, ohi) = oct_bounds[i];
+            let clo = tmin.max(olo);
+            let chi = tmax.min(ohi);
+            if clo.x <= chi.x && clo.y <= chi.y && clo.z <= chi.z {
+                // Only add if the triangle centroid or a sample falls inside this octant (avoids grazing faces)
+                let c = (t.v0 + t.v1 + t.v2) * (1.0 / 3.0);
+                let in_c = c.x >= olo.x - 1e-3
+                    && c.x <= ohi.x + 1e-3
+                    && c.y >= olo.y - 1e-3
+                    && c.y <= ohi.y + 1e-3
+                    && c.z >= olo.z - 1e-3
+                    && c.z <= ohi.z + 1e-3;
+                let any_v = [t.v0, t.v1, t.v2].iter().any(|v| {
+                    v.x >= olo.x - 1e-3
+                        && v.x <= ohi.x + 1e-3
+                        && v.y >= olo.y - 1e-3
+                        && v.y <= ohi.y + 1e-3
+                        && v.z >= olo.z - 1e-3
+                        && v.z <= ohi.z + 1e-3
+                });
+                if in_c || any_v {
+                    oct_has[i] = true;
+                    oct_min[i] = oct_min[i].min(clo);
+                    oct_max[i] = oct_max[i].max(chi);
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(8);
+    for i in 0..8 {
+        if oct_has[i] {
+            out.push(LocalAabb {
+                min: oct_min[i].to_array(),
+                _pad0: 0.0,
+                max: oct_max[i].to_array(),
+                _pad1: 0.0,
+            });
+        }
+    }
+    if out.is_empty() {
+        out.push(LocalAabb {
+            min: smin.to_array(),
+            _pad0: 0.0,
+            max: smax.to_array(),
+            _pad1: 0.0,
+        });
+    }
+    out
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}

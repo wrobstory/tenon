@@ -1,0 +1,158 @@
+# MCP Server, Python & C-ABI Reference
+
+## 1. Stateful MCP Server (`tenon mcp`)
+
+Start over stdio (JSON-RPC 2.0, newline-delimited):
+
+```bash
+tenon --threads 4 mcp --atlas /path/to/parts.atlas --backend auto
+```
+
+Supports `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`, standard `-32700` JSON parse errors, and per-call panic isolation.
+
+### Available MCP Tools
+
+| Tool | Required Args | Description |
+|---|---|---|
+| `atlas_info` | *(none)* | Active backend name, loaded part count, color flag, connector count, live prepared surface count |
+| `prepare_surface` | `points`, `normals` | Build & upload a `SurfaceGrid` once (`cell=4.0`, `pad=48.0`); returns `surface_id`, `dims`, `compact_sites`, `surface_build_ms` |
+| `search_prepared_surface` | `surface_id` | Search catalog against a cached surface (`anchors`, `query`) with zero grid rebuild |
+| `release_surface` | `surface_id` | Free a cached prepared surface handle |
+| `search_surface` | `points`, `normals` | One-shot 3D surface search (`anchors`, `query`, `cell`, `pad`) |
+| `search_outline` | `polygon` | 2D polygon silhouette search (`colors`, `top`, `shortlist`, `angle_step_deg`) |
+| `check_model` | `model_path` | Static overlap + directional connector check on an `.ldr`/`.mpd` file (`tolerance_ldu=0.35`) |
+| `optimize_assembly` | `surfaces`, `parts` | Multi-part differentiable 6-DOF pose optimizer (`sockets`, `creases`, `clearances`, `config`) via Laminate `@grad` AD |
+
+### Example `search_prepared_surface` Arguments
+
+```json
+{
+  "surface_id": "surf_1",
+  "anchors": [
+    { "pos": [100.0, -490.0, -410.0], "normal": [0.85, -0.35, -0.38] }
+  ],
+  "query": {
+    "symmetric": false,
+    "min_extent": 60.0,
+    "max_extent": 260.0,
+    "colors": [4, 15],
+    "top": 20,
+    "refine_top_k": 12,
+    "tol": 5.0,
+    "off": 7.0,
+    "out_penalty": 0.8
+  }
+}
+```
+
+### Example `optimize_assembly` Arguments
+
+```json
+{
+  "surfaces": [
+    { "points": [[...]], "normals": [[...]], "cell": 4.0, "pad": 32.0 }
+  ],
+  "parts": [
+    {
+      "part_id": "92584",
+      "surface_index": 0,
+      "rotation": [[1,0,0],[0,1,0],[0,0,1]],
+      "translation": [100.0, -490.0, -410.0],
+      "locked": false,
+      "surface_weight": 1.0
+    },
+    {
+      "part_id": "3960",
+      "surface_index": 0,
+      "rotation": [[1,0,0],[0,1,0],[0,0,1]],
+      "translation": [40.0, -470.0, -420.0]
+    }
+  ],
+  "sockets": [
+    {
+      "part_a": 0, "pos_a": [-20.0, 0.0, 0.0], "axis_a": [1.0, 0.0, 0.0],
+      "part_b": 1, "pos_b": [ 20.0, 0.0, 0.0], "axis_b": [-1.0, 0.0, 0.0],
+      "pos_weight": 4.0, "axis_weight": 120.0
+    }
+  ],
+  "config": {
+    "outer_iters": 8,
+    "inner_steps": 30,
+    "auto_clearance": true
+  }
+}
+```
+
+---
+
+## 2. Python Zero-Copy NumPy Wrapper (`python/tenon`)
+
+Install in editable mode (or add `python/` to `PYTHONPATH`):
+
+```bash
+pip install -e python/
+# Optional: override native library path via TENON_LIB=/path/to/libtenon.dylib
+```
+
+```python
+import numpy as np
+from tenon import Engine, anchor_from_normal
+
+with Engine("parts.atlas", backend="auto", threads=4) as eng:
+    print(eng.info())
+
+    # 1. Persistent surface search (zero-copy C-contiguous float32 pointer to Rust/Metal)
+    with eng.prepare_surface(pts_f32, nrms_f32, cell=4.0, pad=48.0) as surf:
+        hits = surf.search(
+            [anchor_from_normal([0.0, -460.0, -520.0], [0.0, -0.8, -0.6])],
+            symmetric=True,
+            min_extent=80.0,
+            max_extent=300.0,
+            top=15,
+        )
+
+    # 2. 2D silhouette search
+    outlines = eng.search_outline([[0, 0], [100, 0], [100, 40], [20, 40]], top=10)
+
+    # 3. Static collision & connector check
+    report = eng.check_model("assembly.ldr", tolerance_ldu=0.35)
+
+    # 4. Multi-part Laminate @grad pose optimization
+    opt = eng.optimize_assembly(problem_dict)
+```
+
+`Engine` and `PreparedSurface` are guarded by an internal `threading.RLock`, enforce C-contiguous aligned `float32` buffers via `np.require(..., ["C", "A"])`, and verify `tenon_abi_version() == 2` at load time.
+
+---
+
+## 3. C-ABI v2 Reference (`crates/tenon-ffi` -> `libtenon`)
+
+All functions wrap execution in `catch_unwind` (never aborting across FFI) and record thread-local error messages retrievable via `tenon_last_error()`. Every returned `char*` must be freed with `tenon_free_string`.
+
+```c
+uint32_t tenon_abi_version(void); // returns 2
+char*    tenon_last_error(void);
+void     tenon_free_string(char* ptr);
+
+TenonEngine* tenon_engine_new(const char* atlas_path, const char* backend, uint32_t threads);
+void         tenon_engine_free(TenonEngine* handle);
+char*        tenon_engine_info_json(const TenonEngine* handle);
+
+TenonPreparedSurface* tenon_prepare_surface(
+    const TenonEngine* handle,
+    const float* points_xyz, const float* normals_xyz, size_t count,
+    float cell, float pad);
+void  tenon_surface_free(TenonPreparedSurface* surf);
+
+char* tenon_search_prepared_surface_json(
+    const TenonEngine* handle, const TenonPreparedSurface* surf, const char* query_json);
+char* tenon_search_surface_json(
+    const TenonEngine* handle,
+    const float* points_xyz, const float* normals_xyz, size_t count,
+    float cell, float pad, const char* query_json);
+char* tenon_search_outline_json(const TenonEngine* handle, const char* query_json);
+char* tenon_check_model_json(const TenonEngine* handle, const char* ldr_path, float tolerance_ldu);
+char* tenon_optimize_assembly_json(const TenonEngine* handle, const char* problem_json); // feature = "laminate"
+```
+
+Supported `backend` strings: `"auto"`, `"metal"`, `"cpu"`, `"laminate"`.

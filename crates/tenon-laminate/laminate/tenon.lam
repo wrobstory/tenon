@@ -1,0 +1,244 @@
+// Pure, precision-polymorphic LEGO geometry & pose math for Tenon.
+// Zero storage types, zero buffer allocations — specialized by tenon.lay
+// into C99 (multi-core CPU) and Apple Metal GPU kernels + reverse-mode @grad AD.
+package tenon
+
+import stdlib.math.*
+import stdlib.vec3.*
+
+// 6-DOF rigid body pose: axis-angle rotation (rx, ry, rz) in radians + translation (tx, ty, tz) in LDU.
+case class Pose6(rx, ry, rz, tx, ty, tz) {
+  def trans = Vec3(tx, ty, tz)
+}
+
+// 3x3 rotation matrix stored as three row vectors.
+case class RotMat3(r0, r1, r2) {
+  def mulVec(v) = Vec3(r0.dot(v), r1.dot(v), r2.dot(v))
+}
+
+// Uniform 3D Voronoi surface grid metadata.
+case class GridMeta(ox, oy, oz, invCell, nx, ny, nz)
+
+// Unpacked 3D point + unit normal (used for both part skin points and surface sites).
+case class SurfSite(px, py, pz, nx, ny, nz) {
+  def pos = Vec3(px, py, pz)
+  def norm = Vec3(nx, ny, nz)
+}
+
+// Coarse 6-DOF pose screening task (mirrors tenon_core::CoarsePoseTask).
+case class CoarseTask(r0, r1, r2, t, ptOff, ptLen, tol, off2, halfPtArea)
+
+// Fine scoring task (evaluates exact Tenon score/good/out on 256 fine skin points).
+case class FineScoreTask(r0, r1, r2, t, ptOff, ptLen, tol, off2, outPen, halfPtArea)
+
+// Fine scoring result.
+case class FineScoreOut(score, good, out)
+
+// One skin-point-to-nearest-surface-site observation bound to part `partIdx`.
+case class SampleObs(
+  partIdx,
+  lx, ly, lz,
+  lnx, lny, lnz,
+  sx, sy, sz,
+  snx, sny, snz,
+  weight,
+) {
+  def localPos = Vec3(lx, ly, lz)
+  def localNorm = Vec3(lnx, lny, lnz)
+  def surfPos = Vec3(sx, sy, sz)
+  def surfNorm = Vec3(snx, sny, snz)
+}
+
+// Physical LEGO connector coupling (stud/antistud, pin/pinhole, axle/axlehole, or seam mate).
+// Target: world positions coincide (pa == pb) and connector axes oppose (na + nb == 0).
+case class SocketPair(
+  partA, ax, ay, az, anx, any, anz,
+  partB, bx, by, bz, bnx, bny, bnz,
+  posWeight, axisWeight,
+) {
+  def posA = Vec3(ax, ay, az)
+  def axisA = Vec3(anx, any, anz)
+  def posB = Vec3(bx, by, bz)
+  def axisB = Vec3(bnx, bny, bnz)
+}
+
+// Target crease / mounting-point pull on a specific local point of part `partIdx`.
+case class CreasePull(partIdx, lx, ly, lz, tx, ty, tz, weight) {
+  def localPos = Vec3(lx, ly, lz)
+  def targetPos = Vec3(tx, ty, tz)
+}
+
+// Soft clearance repulsion probe pair keeping two adjacent parts at least `minDist` apart.
+case class ClearancePair(
+  partA, ax, ay, az,
+  partB, bx, by, bz,
+  minDist, weight,
+) {
+  def posA = Vec3(ax, ay, az)
+  def posB = Vec3(bx, by, bz)
+}
+
+// Hyperparameters for the differentiable multi-part assembly energy.
+case class OptWeights(huberDelta, outMargin, outWeight, normWeight, regWeight)
+
+def absVal(x) = select(x < 0.0, -x, x)
+
+// C^2-smooth Rodrigues exponential map R = exp([w]_x) with exact Taylor fallback near w = 0.
+// Never divides by 0 or calls sqrt(0) in forward or reverse mode AD.
+def rodriguesMat(rx, ry, rz) = {
+  val th2 = rx * rx + ry * ry + rz * rz
+  val small = th2 < 1.0e-4
+  val safeTh2 = select(small, 1.0, th2)
+  val th = safeTh2.sqrt
+  val aTaylor = 1.0 - th2 / 6.0 + (th2 * th2) / 120.0
+  val bTaylor = 0.5 - th2 / 24.0 + (th2 * th2) / 720.0
+  val aExact = th.sin / th
+  val bExact = (1.0 - th.cos) / safeTh2
+  val a = select(small, aTaylor, aExact)
+  val b = select(small, bTaylor, bExact)
+
+  val xx = rx * rx
+  val yy = ry * ry
+  val zz = rz * rz
+  val xy = rx * ry
+  val xz = rx * rz
+  val yz = ry * rz
+
+  val r0 = Vec3(1.0 - b * (yy + zz), b * xy - a * rz, b * xz + a * ry)
+  val r1 = Vec3(b * xy + a * rz, 1.0 - b * (xx + zz), b * yz - a * rx)
+  val r2 = Vec3(b * xz - a * ry, b * yz + a * rx, 1.0 - b * (xx + yy))
+  RotMat3(r0, r1, r2)
+}
+
+// Transform a local point by a 6-DOF pose.
+def posePoint(pose, localPt) = {
+  val rot = rodriguesMat(pose.rx, pose.ry, pose.rz)
+  rot.mulVec(localPt) + pose.trans
+}
+
+// Rotate a local unit normal by a 6-DOF pose.
+def poseNormal(pose, localN) = {
+  val rot = rodriguesMat(pose.rx, pose.ry, pose.rz)
+  rot.mulVec(localN)
+}
+
+// Smooth Charbonnier (pseudo-Huber) loss: ~0.5*x^2 near 0, ~delta*|x| for large |x|.
+def charbonnier(x, delta) = {
+  val d2 = delta * delta
+  d2 * ((1.0 + (x * x) / d2).sqrt - 1.0)
+}
+
+// C^1-smooth one-sided quadratic hinge: max(x, 0)^2 (0 value and 0 derivative for x <= 0).
+def posSq(x) = {
+  val p = select(x > 0.0, x, 0.0)
+  p * p
+}
+
+// Smooth surface-fit energy for one part skin sample against its nearest surface site.
+// Combines Charbonnier signed-height fit, asymmetric fairing protrusion barrier (h > outMargin),
+// and sign-invariant normal alignment (1 - (n_p . n_s)^2).
+def sampleEnergy(pose, obs, w) = {
+  val rot = rodriguesMat(pose.rx, pose.ry, pose.rz)
+  val q = rot.mulVec(obs.localPos) + pose.trans
+  val qn = rot.mulVec(obs.localNorm)
+  val sn = obs.surfNorm
+  val h = (q - obs.surfPos).dot(sn)
+  val cosAlign = qn.dot(sn)
+  val eHeight = charbonnier(h, w.huberDelta)
+  val eOut = w.outWeight * posSq(h - w.outMargin)
+  val eNorm = w.normWeight * (1.0 - cosAlign * cosAlign)
+  obs.weight * (eHeight + eOut + eNorm)
+}
+
+// Differentiable LEGO connector mating energy between two parts.
+def socketEnergy(poseA, poseB, sp) = {
+  val rotA = rodriguesMat(poseA.rx, poseA.ry, poseA.rz)
+  val rotB = rodriguesMat(poseB.rx, poseB.ry, poseB.rz)
+  val pa = rotA.mulVec(sp.posA) + poseA.trans
+  val pb = rotB.mulVec(sp.posB) + poseB.trans
+  val na = rotA.mulVec(sp.axisA)
+  val nb = rotB.mulVec(sp.axisB)
+  val posErr = (pa - pb).normSq
+  val axisErr = (na + nb).normSq
+  sp.posWeight * posErr + sp.axisWeight * axisErr
+}
+
+// Target crease / mounting-point energy for one part.
+def creaseEnergy(pose, cp) = {
+  val q = posePoint(pose, cp.localPos)
+  cp.weight * (q - cp.targetPos).normSq
+}
+
+// Soft clearance repulsion barrier between two parts (active when distance < minDist).
+def clearanceEnergy(poseA, poseB, cl) = {
+  val pa = posePoint(poseA, cl.posA)
+  val pb = posePoint(poseB, cl.posB)
+  val d = ((pa - pb).normSq + 1.0e-4).sqrt
+  cl.weight * posSq(cl.minDist - d)
+}
+
+// Gentle quadratic prior keeping unobservable flat-sliding DOFs well-conditioned.
+def poseRegEnergy(pose, initPose, regWeight) = {
+  val drx = pose.rx - initPose.rx
+  val dry = pose.ry - initPose.ry
+  val drz = pose.rz - initPose.rz
+  val dtx = pose.tx - initPose.tx
+  val dty = pose.ty - initPose.ty
+  val dtz = pose.tz - initPose.tz
+  // Scale radians by 50 LDU/rad to match Tenon's rotational conditioning.
+  val rotSq = (drx * drx + dry * dry + drz * drz) * 2500.0
+  val trSq = dtx * dtx + dty * dty + dtz * dtz
+  regWeight * (rotSq + trSq)
+}
+
+// Branchless exact round-half-to-even + clamp to [0, n - 1] for grid dimensions up to 512.
+// Works identically across VM, C99, c-emu, and Apple Metal with zero float-to-int cast primitives.
+def roundClamp512(u, n) = {
+  val t = u + 0.5
+  val r0 = 0
+  val r1 = select((r0 + 256) < n && ((r0 + 256) * 1.0) <= t, r0 + 256, r0)
+  val r2 = select((r1 + 128) < n && ((r1 + 128) * 1.0) <= t, r1 + 128, r1)
+  val r3 = select((r2 +  64) < n && ((r2 +  64) * 1.0) <= t, r2 +  64, r2)
+  val r4 = select((r3 +  32) < n && ((r3 +  32) * 1.0) <= t, r3 +  32, r3)
+  val r5 = select((r4 +  16) < n && ((r4 +  16) * 1.0) <= t, r4 +  16, r4)
+  val r6 = select((r5 +   8) < n && ((r5 +   8) * 1.0) <= t, r5 +   8, r5)
+  val r7 = select((r6 +   4) < n && ((r6 +   4) * 1.0) <= t, r6 +   4, r6)
+  val r8 = select((r7 +   2) < n && ((r7 +   2) * 1.0) <= t, r7 +   2, r7)
+  val r9 = select((r8 +   1) < n && ((r8 +   1) * 1.0) <= t, r8 +   1, r8)
+  val exactHalfOdd = ((r9 * 1.0) == t) && ((r9 % 2) == 1)
+  select(exactHalfOdd && r9 > 0, r9 - 1, r9)
+}
+
+// Flat 3D Voronoi grid index for world point q.
+def gridFlatIdx(q, meta) = {
+  val rx = (q.x - meta.ox) * meta.invCell
+  val ry = (q.y - meta.oy) * meta.invCell
+  val rz = (q.z - meta.oz) * meta.invCell
+  val ix = roundClamp512(rx, meta.nx)
+  val iy = roundClamp512(ry, meta.ny)
+  val iz = roundClamp512(rz, meta.nz)
+  (ix * meta.ny + iy) * meta.nz + iz
+}
+
+// Coarse screening hit indicator (1.0 if sample matches surface within tol/off/normal gate, else 0.0).
+def coarseSampleHit(q, np, site, tol, off2) = {
+  val v = q - site.pos
+  val ns = site.norm
+  val h = v.dot(ns)
+  val m2 = (v.normSq - h * h).max(0.0)
+  val hit = (m2 < off2) && (absVal(h) < tol) && (absVal(ns.dot(np)) > 0.93)
+  select(hit, 1.0, 0.0)
+}
+
+// Fine scoring hit pair (isGood, isOut) matching tenon_cpu::score_points_full / kernels.metal.
+def fineSampleClassify(q, np, site, tol, off2) = {
+  val v = q - site.pos
+  val ns = site.norm
+  val h = v.dot(ns)
+  val m2 = (v.normSq - h * h).max(0.0)
+  val c = absVal(ns.dot(np))
+  val on = m2 < off2
+  val isGood = on && (absVal(h) < tol) && (c > 0.93)
+  val isOut = (on || (m2 < 1600.0)) && (h > tol) && (c > 0.5)
+  (select(isGood, 1.0, 0.0), select(isOut, 1.0, 0.0))
+}

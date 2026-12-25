@@ -1,0 +1,170 @@
+// Typed Laminate layup for Tenon:
+//   1. `coarseScreen`: single-source coarse pose screening (compiles to parallel C99 + Apple Metal)
+//   2. `fineScore`:    exact 256-point fine surface scoring
+//   3. `@grad assemblyEnergy`: differentiable multi-part LEGO fairing & connector pose energy
+//      with compiler-synthesized exact reverse-mode AD (`assemblyEnergy.vjp` / `.fwd` / `.bwd`).
+package tenon
+
+import stdlib.math.*
+import stdlib.vec3.*
+
+// --- Heterogeneous & Concrete ABI Layout Refinements ---
+
+case class Pose6(
+  rx: F64, ry: F64, rz: F64,
+  tx: F64, ty: F64, tz: F64,
+)
+
+case class GridMeta(
+  ox: F32, oy: F32, oz: F32,
+  invCell: F32,
+  nx: I32, ny: I32, nz: I32,
+)
+
+case class SurfSite(
+  px: F32, py: F32, pz: F32,
+  nx: F32, ny: F32, nz: F32,
+)
+
+case class CoarseTask(
+  r0: Vec3[F32], r1: Vec3[F32], r2: Vec3[F32],
+  t: Vec3[F32],
+  ptOff: I32, ptLen: I32,
+  tol: F32, off2: F32, halfPtArea: F32,
+)
+
+case class FineScoreTask(
+  r0: Vec3[F32], r1: Vec3[F32], r2: Vec3[F32],
+  t: Vec3[F32],
+  ptOff: I32, ptLen: I32,
+  tol: F32, off2: F32, outPen: F32, halfPtArea: F32,
+)
+
+case class FineScoreOut(score: F32, good: F32, out: F32)
+
+case class SampleObs(
+  partIdx: I32,
+  lx: F64, ly: F64, lz: F64,
+  lnx: F64, lny: F64, lnz: F64,
+  sx: F64, sy: F64, sz: F64,
+  snx: F64, sny: F64, snz: F64,
+  weight: F64,
+)
+
+case class SocketPair(
+  partA: I32, ax: F64, ay: F64, az: F64, anx: F64, any: F64, anz: F64,
+  partB: I32, bx: F64, by: F64, bz: F64, bnx: F64, bny: F64, bnz: F64,
+  posWeight: F64, axisWeight: F64,
+)
+
+case class CreasePull(
+  partIdx: I32,
+  lx: F64, ly: F64, lz: F64,
+  tx: F64, ty: F64, tz: F64,
+  weight: F64,
+)
+
+case class ClearancePair(
+  partA: I32, ax: F64, ay: F64, az: F64,
+  partB: I32, bx: F64, by: F64, bz: F64,
+  minDist: F64, weight: F64,
+)
+
+case class OptWeights(
+  huberDelta: F64,
+  outMargin: F64,
+  outWeight: F64,
+  normWeight: F64,
+  regWeight: F64,
+)
+
+// --- Kernel 1: Coarse Pose Screening (64 coarse points per part, exact count * 0.5 * area) ---
+
+kernel def coarseScreen[T, P, G, S](
+  tasks: Buf[CoarseTask, T],
+  coarsePts: Buf[SurfSite, P],
+  gridIdx: Buf[I32, G],
+  sites: Buf[SurfSite, S],
+  meta: GridMeta,
+): Buf[F32, T] = {
+  tasks.map { task =>
+    val rot = RotMat3(task.r0, task.r1, task.r2)
+    val count = (0 until 64).foldLeft(0.0f) { (acc, k) =>
+      val valid = k < task.ptLen
+      val ptIdx = select(valid, task.ptOff + k, 0)
+      val pt = coarsePts(ptIdx)
+      val q = rot.mulVec(pt.pos) + task.t
+      val np = rot.mulVec(pt.norm)
+      val flat = gridFlatIdx(q, meta)
+      val site = sites(gridIdx(flat))
+      val hit = select(valid, coarseSampleHit(q, np, site, task.tol, task.off2), 0.0f)
+      acc + hit
+    }
+    count * task.halfPtArea
+  }
+}
+
+// --- Kernel 2: Exact 256-Point Fine Scoring ---
+
+kernel def fineScore[T, P, G, S](
+  tasks: Buf[FineScoreTask, T],
+  finePts: Buf[SurfSite, P],
+  gridIdx: Buf[I32, G],
+  sites: Buf[SurfSite, S],
+  meta: GridMeta,
+): Buf[FineScoreOut, T] = {
+  tasks.map { task =>
+    val rot = RotMat3(task.r0, task.r1, task.r2)
+    val totals = (0 until 256).foldLeft((0.0f, 0.0f)) { (acc, k) =>
+      val valid = k < task.ptLen
+      val ptIdx = select(valid, task.ptOff + k, 0)
+      val pt = finePts(ptIdx)
+      val q = rot.mulVec(pt.pos) + task.t
+      val np = rot.mulVec(pt.norm)
+      val flat = gridFlatIdx(q, meta)
+      val site = sites(gridIdx(flat))
+      val (gHit, oHit) = fineSampleClassify(q, np, site, task.tol, task.off2)
+      (acc._1 + select(valid, gHit, 0.0f), acc._2 + select(valid, oHit, 0.0f))
+    }
+    val good = totals._1 * task.halfPtArea
+    val out = totals._2 * task.halfPtArea
+    FineScoreOut(good - task.outPen * out, good, out)
+  }
+}
+
+// --- Kernel 3: Differentiable Multi-Part LEGO Assembly Pose Energy (@grad) ---
+// Synthesizes exact reverse-mode `assemblyEnergy.vjp`, `.fwd`, and `.bwd` with
+// deterministic segmented-reduction gather adjoints into `poses: Buf[Pose6, K]`.
+
+@grad
+kernel def assemblyEnergy[K, M, C, E, Q](
+  poses: Buf[Pose6, K],
+  initPoses: Buf[Pose6, K],
+  samples: Buf[SampleObs, M],
+  sockets: Buf[SocketPair, C],
+  creases: Buf[CreasePull, E],
+  clearances: Buf[ClearancePair, Q],
+  weights: OptWeights,
+): F64 = {
+  val eSurf = samples.view.map { obs =>
+    sampleEnergy(poses(obs.partIdx), obs, weights)
+  }.sum
+
+  val eSock = sockets.view.map { sp =>
+    socketEnergy(poses(sp.partA), poses(sp.partB), sp)
+  }.sum
+
+  val eCrease = creases.view.map { cp =>
+    creaseEnergy(poses(cp.partIdx), cp)
+  }.sum
+
+  val eClear = clearances.view.map { cl =>
+    clearanceEnergy(poses(cl.partA), poses(cl.partB), cl)
+  }.sum
+
+  val eReg = poses.zip(initPoses).map { (p, p0) =>
+    poseRegEnergy(p, p0, weights.regWeight)
+  }.sum
+
+  eSurf + eSock + eCrease + eClear + eReg
+}

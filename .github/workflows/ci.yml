@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and test workspace (default features, including tenon-laminate)
+        run: cargo test --workspace
+      - name: Check pure-Rust build without optional Laminate feature
+        run: |
+          cargo check -p tenon-cli --no-default-features
+          cargo check -p tenon-ffi --no-default-features
+      - name: Release build
+        run: cargo build --release

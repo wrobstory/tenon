@@ -1,0 +1,419 @@
+//! Portable multi-core CPU compute backend (Rayon + f32), plus corrected hierarchical 2D
+//! silhouette search and clean-room static collision / directional connector verification.
+
+pub mod outline;
+pub mod verify;
+
+use anyhow::Result;
+use tenon_atlas::{Atlas, SkinPoint};
+use tenon_core::{
+    CoarsePoseTask, ComputeBackend, PreparedSurface, RefineResult, RefineTask, SurfaceGrid,
+    rodrigues, solve_spd,
+};
+use glam::{Mat3, Vec3};
+use rayon::prelude::*;
+use std::any::Any;
+
+struct CpuPreparedSurface {
+    grid: SurfaceGrid,
+}
+
+impl PreparedSurface for CpuPreparedSurface {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn grid(&self) -> &SurfaceGrid {
+        &self.grid
+    }
+}
+
+/// First-class portable CPU backend using Rayon.
+#[derive(Debug, Default)]
+pub struct CpuBackend;
+
+impl CpuBackend {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl ComputeBackend for CpuBackend {
+    fn name(&self) -> &'static str {
+        "cpu-rayon"
+    }
+
+    fn prepare_surface(
+        &self,
+        points: &[[f32; 3]],
+        normals: &[[f32; 3]],
+        cell: f32,
+        pad: f32,
+    ) -> Result<Box<dyn PreparedSurface>> {
+        let grid = SurfaceGrid::try_build(points, normals, cell, pad)?;
+        Ok(Box::new(CpuPreparedSurface { grid }))
+    }
+
+    fn score_coarse(
+        &self,
+        atlas: &Atlas,
+        surface: &dyn PreparedSurface,
+        tasks: &[CoarsePoseTask],
+    ) -> Result<Vec<f32>> {
+        let grid = surface.grid();
+        let all_coarse = atlas.coarse_points();
+        let scores: Vec<f32> = tasks
+            .par_iter()
+            .map(|task| {
+                let off = task.meta[0] as usize;
+                let len = task.meta[1] as usize;
+                let pts = &all_coarse[off..off + len];
+                let r = task_rot_mat(task.r0, task.r1, task.r2);
+                let t = Vec3::new(task.t[0], task.t[1], task.t[2]);
+                let tol = task.r0[3];
+                let off2 = task.r1[3];
+                let half_pt_area = task.r2[3];
+                // Exact integer count multiplied once by uniform area weight!
+                let count = count_coarse_good(grid, pts, r, t, tol, off2);
+                (count as f32) * half_pt_area
+            })
+            .collect();
+        Ok(scores)
+    }
+
+    fn refine_batch(
+        &self,
+        atlas: &Atlas,
+        surface: &dyn PreparedSurface,
+        tasks: &[RefineTask],
+        symmetric: bool,
+    ) -> Result<Vec<RefineResult>> {
+        let grid = surface.grid();
+        let all_fine = atlas.fine_points();
+        let results: Vec<RefineResult> = tasks
+            .par_iter()
+            .map(|task| refine_one_task(grid, all_fine, task, symmetric))
+            .collect();
+        Ok(results)
+    }
+}
+
+#[inline]
+fn task_rot_mat(r0: [f32; 4], r1: [f32; 4], r2: [f32; 4]) -> Mat3 {
+    Mat3::from_cols(
+        Vec3::new(r0[0], r1[0], r2[0]),
+        Vec3::new(r0[1], r1[1], r2[1]),
+        Vec3::new(r0[2], r1[2], r2[2]),
+    )
+}
+
+/// Fast coarse screening: returns exact integer count of qualifying samples.
+#[inline]
+pub fn count_coarse_good(
+    grid: &SurfaceGrid,
+    pts: &[SkinPoint],
+    r: Mat3,
+    t: Vec3,
+    tol: f32,
+    off2: f32,
+) -> u32 {
+    let mut count = 0u32;
+    for sp in pts {
+        let q = r * Vec3::from_array(sp.pos) + t;
+        let (h, m2, n_s) = grid.sd(q);
+        if m2 < off2 && h.abs() < tol {
+            let n_p = r * sp.normal();
+            if n_s.dot(n_p).abs() > 0.93 {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// Exact integer-count surface-fit scoring: returns `(score, good, out)`.
+#[inline]
+pub fn score_points_full(
+    grid: &SurfaceGrid,
+    pts: &[SkinPoint],
+    pt_area: f32,
+    r: Mat3,
+    t: Vec3,
+    tol: f32,
+    off: f32,
+    out_penalty: f32,
+) -> (f32, f32, f32) {
+    let off2 = off * off;
+    let out_off2 = 1600.0f32; // 40^2
+    let mut n_good = 0u32;
+    let mut n_out = 0u32;
+
+    for sp in pts {
+        let q = r * Vec3::from_array(sp.pos) + t;
+        let (h, m2, n_s) = grid.sd(q);
+        let n_p = r * sp.normal();
+        let c = n_s.dot(n_p).abs();
+        let on = m2 < off2;
+        if on && h.abs() < tol && c > 0.93 {
+            n_good += 1;
+        }
+        if (on || m2 < out_off2) && h > tol && c > 0.5 {
+            n_out += 1;
+        }
+    }
+    let half_w = 0.5 * pt_area;
+    let good = (n_good as f32) * half_w;
+    let out = (n_out as f32) * half_w;
+    (good - out_penalty * out, good, out)
+}
+
+fn refine_one_task(
+    grid: &SurfaceGrid,
+    all_fine: &[SkinPoint],
+    task: &RefineTask,
+    sym: bool,
+) -> RefineResult {
+    let fine_off = task.meta[0] as usize;
+    let fine_len = task.meta[1] as usize;
+    let part_idx = task.meta[2];
+    let pts = &all_fine[fine_off..fine_off + fine_len];
+    let pt_area = task.t_area[3];
+    let r0 = task_rot_mat(task.r0, task.r1, task.r2);
+    let t0 = Vec3::new(task.t_area[0], task.t_area[1], task.t_area[2]);
+    let center_local = Vec3::new(
+        task.center_sym[0],
+        task.center_sym[1],
+        task.center_sym[2],
+    );
+
+    let Some((r_ref, t_ref)) = refine_analytic_icp(grid, center_local, pts, pt_area, r0, t0, sym)
+    else {
+        return RefineResult {
+            scores: [0.0; 4],
+            r0: [0.0; 4],
+            r1: [0.0; 4],
+            r2: [0.0; 4],
+            t_part: [0.0, 0.0, 0.0, f32::from_bits(part_idx)],
+        };
+    };
+
+    let (score, good, out) = score_points_full(
+        grid,
+        pts,
+        pt_area,
+        r_ref,
+        t_ref,
+        task.r0[3],
+        task.r1[3],
+        task.r2[3],
+    );
+    RefineResult {
+        scores: [score, good, out, 1.0],
+        r0: [r_ref.x_axis.x, r_ref.y_axis.x, r_ref.z_axis.x, 0.0],
+        r1: [r_ref.x_axis.y, r_ref.y_axis.y, r_ref.z_axis.y, 0.0],
+        r2: [r_ref.x_axis.z, r_ref.y_axis.z, r_ref.z_axis.z, 0.0],
+        t_part: [t_ref.x, t_ref.y, t_ref.z, f32::from_bits(part_idx)],
+    }
+}
+
+/// Analytic Point-to-Plane IRLS (damped Gauss-Newton with Huber/soft-L1 weights).
+///
+/// Never early-exits before reaching the final 9-LDU gate (`iter >= 4`), factors out the
+/// uniform sample area `pt_area`, and uses identical `L2` translation norm clamping (<= 25 LDU)
+/// for both symmetric and free solves.
+pub fn refine_analytic_icp(
+    grid: &SurfaceGrid,
+    center_local: Vec3,
+    pts: &[SkinPoint],
+    pt_area: f32,
+    mut r: Mat3,
+    mut t: Vec3,
+    sym: bool,
+) -> Option<(Mat3, Vec3)> {
+    const GATES: [f32; 6] = [28.0, 20.0, 14.0, 10.0, 9.0, 9.0];
+    const INV_ROT_SCALE: f32 = 1.0 / 50.0;
+    const INV_HUBER_DELTA: f32 = 1.0 / 3.0;
+    const M2_MAX: f32 = 81.0;
+
+    // Minimum active sample count equivalent to `active_area >= 1500.0`
+    let min_active_count = (1500.0 / pt_area.max(1e-6)).ceil() as u32;
+    let abs_lam = 1e-2 / pt_area.max(1e-6);
+
+    for (iter, &h_gate) in GATES.iter().enumerate() {
+        let c_world = r * center_local + t;
+        let pivot = if sym {
+            Vec3::new(0.0, c_world.y, c_world.z)
+        } else {
+            c_world
+        };
+
+        let mut active_count = 0u32;
+
+        if sym {
+            let mut a = [[0.0f32; 3]; 3];
+            let mut b = [0.0f32; 3];
+
+            for sp in pts {
+                let q = r * Vec3::from_array(sp.pos) + t;
+                let (h, m2, n_s) = grid.sd(q);
+                if m2 >= M2_MAX || h.abs() >= h_gate {
+                    continue;
+                }
+                let n_p = r * sp.normal();
+                if n_s.dot(n_p).abs() <= 0.75 {
+                    continue;
+                }
+                active_count += 1;
+                let hd = h * INV_HUBER_DELTA;
+                let w = 1.0 / (1.0 + hd * hd).sqrt();
+                let rel = q - pivot;
+                let j0 = rel.cross(n_s).x * INV_ROT_SCALE;
+                let j = [j0, n_s.y, n_s.z];
+                for row in 0..3 {
+                    let wj = w * j[row];
+                    b[row] -= wj * h;
+                    for col in row..3 {
+                        a[row][col] += wj * j[col];
+                    }
+                }
+            }
+
+            if active_count < min_active_count {
+                return None;
+            }
+            for row in 0..3 {
+                for col in 0..row {
+                    a[row][col] = a[col][row];
+                }
+            }
+            let trace = a[0][0] + a[1][1] + a[2][2];
+            let lam = 1e-3 * (trace / 3.0) + abs_lam;
+            for i in 0..3 {
+                a[i][i] += lam;
+            }
+            let v = solve_spd(&a, &b)?;
+            let wx = (v[0] * INV_ROT_SCALE).clamp(-0.35, 0.35);
+            let mut dt = Vec3::new(0.0, v[1], v[2]);
+            let dlen = dt.length();
+            if dlen > 25.0 {
+                dt *= 25.0 / dlen;
+            }
+            let dr = rodrigues(Vec3::new(wx, 0.0, 0.0));
+            r = dr * r;
+            t = pivot + dr * (t - pivot) + dt;
+            // Only allow convergence break once inside the final 9-LDU gate!
+            if iter >= 4 && wx.abs() < 1e-4 && dlen < 0.03 {
+                break;
+            }
+        } else {
+            let mut a = [[0.0f32; 6]; 6];
+            let mut b = [0.0f32; 6];
+
+            for sp in pts {
+                let q = r * Vec3::from_array(sp.pos) + t;
+                let (h, m2, n_s) = grid.sd(q);
+                if m2 >= M2_MAX || h.abs() >= h_gate {
+                    continue;
+                }
+                let n_p = r * sp.normal();
+                if n_s.dot(n_p).abs() <= 0.75 {
+                    continue;
+                }
+                active_count += 1;
+                let hd = h * INV_HUBER_DELTA;
+                let w = 1.0 / (1.0 + hd * hd).sqrt();
+                let rel = q - pivot;
+                let rxn = rel.cross(n_s) * INV_ROT_SCALE;
+                let j = [rxn.x, rxn.y, rxn.z, n_s.x, n_s.y, n_s.z];
+                for row in 0..6 {
+                    let wj = w * j[row];
+                    b[row] -= wj * h;
+                    for col in row..6 {
+                        a[row][col] += wj * j[col];
+                    }
+                }
+            }
+
+            if active_count < min_active_count {
+                return None;
+            }
+            for row in 0..6 {
+                for col in 0..row {
+                    a[row][col] = a[col][row];
+                }
+            }
+            let trace: f32 = (0..6).map(|i| a[i][i]).sum();
+            let lam = 1e-3 * (trace / 6.0) + abs_lam;
+            for i in 0..6 {
+                a[i][i] += lam;
+            }
+            let v = solve_spd(&a, &b)?;
+            let mut omega = Vec3::new(v[0], v[1], v[2]) * INV_ROT_SCALE;
+            let olen = omega.length();
+            if olen > 0.35 {
+                omega *= 0.35 / olen;
+            }
+            let mut dt = Vec3::new(v[3], v[4], v[5]);
+            let dlen = dt.length();
+            if dlen > 25.0 {
+                dt *= 25.0 / dlen;
+            }
+            let dr = rodrigues(omega);
+            r = dr * r;
+            t = pivot + dr * (t - pivot) + dt;
+            if iter >= 4 && olen < 1e-4 && dlen < 0.03 {
+                break;
+            }
+        }
+    }
+
+    Some((r, t))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tenon_atlas::encode_oct_normal;
+
+    #[test]
+    fn test_icp_recovers_known_rigid_perturbation() {
+        // Build a curved saddle surface so all 6 DOFs are observable
+        let mut pts = Vec::new();
+        let mut nrms = Vec::new();
+        for ix in -15..=15 {
+            let x = (ix as f32) * 3.0;
+            for iz in -15..=15 {
+                let z = (iz as f32) * 3.0;
+                let y = 0.012 * x * x - 0.010 * z * z;
+                let n = Vec3::new(-0.024 * x, 1.0, 0.020 * z).normalize();
+                pts.push([x, y, z]);
+                nrms.push(n.to_array());
+            }
+        }
+        let grid = SurfaceGrid::build(&pts, &nrms, 2.0, 30.0);
+
+        // Create a synthetic 256-point curved patch lying exactly on the surface
+        let mut skin = Vec::new();
+        for ix in 0..16 {
+            let x = -22.5 + (ix as f32) * 3.0;
+            for iz in 0..16 {
+                let z = -22.5 + (iz as f32) * 3.0;
+                let y = 0.012 * x * x - 0.010 * z * z;
+                let n = Vec3::new(-0.024 * x, 1.0, 0.020 * z).normalize();
+                skin.push(SkinPoint {
+                    pos: [x, y, z],
+                    normal_oct: encode_oct_normal(n),
+                });
+            }
+        }
+        // Perturb pose by ~6 deg and ~4 LDU
+        let r_pert = rodrigues(Vec3::new(0.08, -0.06, 0.05));
+        let t_pert = Vec3::new(2.5, 4.0, -2.0);
+        let (r_fit, t_fit) =
+            refine_analytic_icp(&grid, Vec3::ZERO, &skin, 16.0, r_pert, t_pert, false)
+                .expect("ICP should converge");
+
+        let (score, good, out) = score_points_full(&grid, &skin, 16.0, r_fit, t_fit, 5.0, 7.0, 0.8);
+        assert!(good > 1800.0 && out < 50.0, "score={score} good={good} out={out}");
+    }
+}

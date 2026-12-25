@@ -1,0 +1,1143 @@
+//! Fast parallel LDraw (.dat / .ldr / .mpd) parser, clean-room connector extractor,
+//! and Rebrickable color availability loader.
+//!
+//! Uses only open LDraw geometry files and Rebrickable CSVs (never proprietary Studio files).
+
+use anyhow::{Context, Result, bail};
+use flate2::read::GzDecoder;
+use glam::{Mat3, Vec3};
+use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+/// A single triangle in LDraw coordinates (LDU: 20 = 1 stud, -Y is up).
+#[derive(Debug, Clone, Copy)]
+pub struct Triangle {
+    pub v0: Vec3,
+    pub v1: Vec3,
+    pub v2: Vec3,
+    pub color: i32,
+    /// True if this triangle came from a stud primitive (`stud*.dat`), excluded from solid collision boxes.
+    pub is_stud: bool,
+}
+
+/// Clean-room LEGO connector kinds extracted directly from canonical LDraw primitives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u32)]
+pub enum ConnectorKind {
+    Stud = 0,
+    AntiStud = 1,
+    PinHole = 2,
+    AxleHole = 3,
+    Axle = 4,
+}
+
+impl ConnectorKind {
+    pub fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Stud),
+            1 => Some(Self::AntiStud),
+            2 => Some(Self::PinHole),
+            3 => Some(Self::AxleHole),
+            4 => Some(Self::Axle),
+            _ => None,
+        }
+    }
+}
+
+/// A connector extracted from LDraw primitive references inside a part.
+#[derive(Debug, Clone, Copy)]
+pub struct Connector {
+    pub pos: Vec3,
+    pub axis: Vec3,
+    pub kind: ConnectorKind,
+    pub radius: f32,
+}
+
+/// Resolved geometry and connectors for a single LDraw part.
+#[derive(Debug, Clone)]
+pub struct PartGeometry {
+    pub part_id: String,
+    pub description: String,
+    pub triangles: Vec<Triangle>,
+    pub connectors: Vec<Connector>,
+    pub bfc_certified: bool,
+}
+
+/// A placed part inside an `.ldr` or `.mpd` model.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlacedPart {
+    pub part_id: String,
+    pub color: i32,
+    /// Row-major 3x3 rotation matrix.
+    pub rot: [[f32; 3]; 3],
+    pub pos: [f32; 3],
+}
+
+/// Pre-tokenized LDraw block cached in memory so primitives like `stud.dat` are parsed once.
+#[derive(Debug, Clone)]
+enum ParsedCmd {
+    BfcCcw(bool),
+    BfcInvertNext,
+    Subfile {
+        color: i32,
+        pos: Vec3,
+        rot: Mat3,
+        name: String,
+    },
+    Tri {
+        color: i32,
+        v0: Vec3,
+        v1: Vec3,
+        v2: Vec3,
+    },
+    Quad {
+        color: i32,
+        v0: Vec3,
+        v1: Vec3,
+        v2: Vec3,
+        v3: Vec3,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct ParsedBlock {
+    raw_title: String,
+    bfc_certified: bool,
+    cmds: Vec<ParsedCmd>,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedFile {
+    /// Root block name (for single-block `.dat`, `"__root__"`; for MPD-in-`.dat`, first `0 FILE` name).
+    root: String,
+    blocks: FxHashMap<String, ParsedBlock>,
+}
+
+/// Indexed LDraw library supporting one or more search roots (e.g. official + unofficial).
+pub struct LDrawLibrary {
+    /// Lowercased normalized relative key (e.g. "3001.dat", "s/64680s01.dat", "stud.dat") -> full path.
+    files: FxHashMap<String, PathBuf>,
+    /// Canonical top-level part IDs discovered under `parts/*.dat`.
+    part_ids: Vec<String>,
+    /// Optional color RGB table parsed from `LDConfig.ldr`.
+    pub colors_rgb: FxHashMap<i32, [u8; 3]>,
+    /// Parsed file cache (massive speedup during atlas builds when `stud.dat` etc. are referenced thousands of times).
+    parse_cache: RwLock<FxHashMap<PathBuf, Arc<ParsedFile>>>,
+}
+
+fn normalize_ref(s: &str) -> String {
+    s.trim().replace('\\', "/").to_ascii_lowercase()
+}
+
+impl LDrawLibrary {
+    /// Index one or more LDraw root directories. Earlier roots win on name collision.
+    /// Fails if none of the provided roots exist.
+    pub fn open<P: AsRef<Path>>(roots: &[P]) -> Result<Self> {
+        let mut files: FxHashMap<String, PathBuf> = FxHashMap::default();
+        let mut top_parts: FxHashSet<String> = FxHashSet::default();
+        let mut colors_rgb: FxHashMap<i32, [u8; 3]> = FxHashMap::default();
+        let mut existing_roots = 0usize;
+
+        for root in roots {
+            let root = root.as_ref();
+            if !root.exists() {
+                continue;
+            }
+            existing_roots += 1;
+
+            for cand in [root.join("LDConfig.ldr"), root.join("ldraw/LDConfig.ldr")] {
+                if cand.is_file() && colors_rgb.is_empty() {
+                    let _ = parse_ldconfig(&cand, &mut colors_rgb);
+                }
+            }
+
+            let bases = if root.join("parts").is_dir() {
+                vec![root.to_path_buf()]
+            } else if root.join("ldraw/parts").is_dir() {
+                vec![root.join("ldraw")]
+            } else {
+                vec![root.to_path_buf()]
+            };
+
+            for base in bases {
+                let parts_dir = base.join("parts");
+                if parts_dir.is_dir() {
+                    index_dir(&parts_dir, "", true, &mut files, &mut top_parts)?;
+                    let sub_s = parts_dir.join("s");
+                    if sub_s.is_dir() {
+                        index_dir(&sub_s, "s/", false, &mut files, &mut top_parts)?;
+                    }
+                }
+                let p_dir = base.join("p");
+                if p_dir.is_dir() {
+                    index_dir(&p_dir, "", false, &mut files, &mut top_parts)?;
+                    for sub in ["48", "8"] {
+                        let sub_dir = p_dir.join(sub);
+                        if sub_dir.is_dir() {
+                            let prefix = format!("{sub}/");
+                            index_dir(&sub_dir, &prefix, false, &mut files, &mut top_parts)?;
+                        }
+                    }
+                }
+            }
+        }
+
+        if existing_roots == 0 {
+            bail!("none of the provided LDraw root directories exist");
+        }
+
+        let mut part_ids: Vec<String> = top_parts.into_iter().collect();
+        part_ids.sort();
+
+        Ok(Self {
+            files,
+            part_ids,
+            colors_rgb,
+            parse_cache: RwLock::new(FxHashMap::default()),
+        })
+    }
+
+    pub fn file_count(&self) -> usize {
+        self.files.len()
+    }
+
+    pub fn part_ids(&self) -> &[String] {
+        &self.part_ids
+    }
+
+    pub fn resolve(&self, name: &str) -> Option<&PathBuf> {
+        let key = normalize_ref(name);
+        if let Some(p) = self.files.get(&key) {
+            return Some(p);
+        }
+        if !key.ends_with(".dat") {
+            let with_ext = format!("{key}.dat");
+            if let Some(p) = self.files.get(&with_ext) {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    fn load_parsed(&self, path: &Path) -> Option<Arc<ParsedFile>> {
+        if let Ok(guard) = self.parse_cache.read() {
+            if let Some(pf) = guard.get(path) {
+                return Some(Arc::clone(pf));
+            }
+        }
+        let bytes = fs::read(path).ok()?;
+        let text = String::from_utf8_lossy(&bytes);
+        let parsed = Arc::new(parse_ldraw_text(&text));
+        if let Ok(mut guard) = self.parse_cache.write() {
+            guard.insert(path.to_path_buf(), Arc::clone(&parsed));
+        }
+        Some(parsed)
+    }
+
+    /// Return the RAW title line of a part (preserving `~Moved to`, `~`, `=`, `_` prefixes so
+    /// atlas builders can filter stubs and subparts accurately without duplicating moved parts!).
+    pub fn raw_title(&self, part_id: &str) -> Option<String> {
+        let key = if part_id.ends_with(".dat") {
+            part_id.to_string()
+        } else {
+            format!("{part_id}.dat")
+        };
+        let path = self.resolve(&key)?;
+        let f = File::open(path).ok()?;
+        let reader = BufReader::new(f);
+        let mut saw_file_header = false;
+        for line in reader.lines().take(6).flatten() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with("0 FILE ") || trimmed.starts_with("0 file ") {
+                saw_file_header = true;
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("0 ") {
+                let d = rest.trim();
+                // Skip pure metadata lines inside MPD-wrapped parts
+                if d.starts_with("Name:") || d.starts_with("Author:") || d.starts_with('!') {
+                    continue;
+                }
+                return Some(d.to_string());
+            } else if !saw_file_header {
+                return Some(trimmed.to_string());
+            } else {
+                break;
+            }
+        }
+        None
+    }
+
+    /// Display description (resolving `~Moved to` redirects).
+    pub fn description(&self, part_id: &str) -> Option<String> {
+        self.description_depth(part_id, 0)
+    }
+
+    fn description_depth(&self, part_id: &str, depth: usize) -> Option<String> {
+        if depth > 4 {
+            return None;
+        }
+        let raw = self.raw_title(part_id)?;
+        if let Some(rest) = raw.strip_prefix("~Moved to ") {
+            if let Some(target) = rest.split_whitespace().next() {
+                if let Some(moved) = self.description_depth(&target.to_ascii_lowercase(), depth + 1)
+                {
+                    return Some(moved);
+                }
+            }
+        }
+        Some(raw)
+    }
+
+    /// Recursively parse a part's triangles and clean-room LDraw primitive connectors.
+    pub fn load_part(&self, part_id: &str) -> Option<PartGeometry> {
+        let key = format!("{}.dat", part_id.to_ascii_lowercase());
+        let path = self.resolve(&key)?;
+        let parsed = self.load_parsed(path)?;
+        let root_block = parsed.blocks.get(&parsed.root)?;
+        let description = if !root_block.raw_title.is_empty() {
+            root_block.raw_title.clone()
+        } else {
+            self.description(part_id).unwrap_or_default()
+        };
+
+        let mut triangles = Vec::with_capacity(256);
+        let mut connectors = Vec::new();
+        let mut tubes: Vec<(Vec3, Vec3, bool)> = Vec::new(); // (pos, axis, is_1wide_post)
+        let mut stack: Vec<String> = Vec::with_capacity(16);
+
+        self.eval_block(
+            &parsed,
+            &parsed.root,
+            Mat3::IDENTITY,
+            Vec3::ZERO,
+            16,
+            false,
+            false,
+            &mut stack,
+            &mut triangles,
+            &mut connectors,
+            &mut tubes,
+        );
+
+        // Derive physical stud-grid AntiStud receptors from underside tubes & 1x1 hollows!
+        infer_antistud_receptors(&triangles, &tubes, &mut connectors);
+        dedup_connectors(&mut connectors);
+
+        Some(PartGeometry {
+            part_id: part_id.to_string(),
+            description,
+            triangles,
+            connectors,
+            bfc_certified: root_block.bfc_certified,
+        })
+    }
+
+    /// Load many parts in parallel using Rayon.
+    pub fn load_parts_parallel(&self, ids: &[String]) -> Vec<PartGeometry> {
+        ids.par_iter().filter_map(|id| self.load_part(id)).collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_block(
+        &self,
+        current_file: &ParsedFile,
+        block_name: &str,
+        parent_rot: Mat3,
+        parent_pos: Vec3,
+        parent_color: i32,
+        parent_invert: bool,
+        in_stud: bool,
+        stack: &mut Vec<String>,
+        out_tris: &mut Vec<Triangle>,
+        out_conns: &mut Vec<Connector>,
+        out_tubes: &mut Vec<(Vec3, Vec3, bool)>,
+    ) {
+        if stack.len() >= 18 {
+            return;
+        }
+        let Some(block) = current_file.blocks.get(block_name) else {
+            return;
+        };
+
+        let mut bfc_ccw = true;
+        let mut invert_next = false;
+
+        for cmd in &block.cmds {
+            match cmd {
+                ParsedCmd::BfcCcw(ccw) => {
+                    bfc_ccw = *ccw;
+                }
+                ParsedCmd::BfcInvertNext => {
+                    invert_next = true;
+                }
+                ParsedCmd::Subfile {
+                    color,
+                    pos,
+                    rot,
+                    name,
+                } => {
+                    let col = if *color == 16 { parent_color } else { *color };
+                    let world_rot = parent_rot * *rot;
+                    let world_pos = parent_rot * *pos + parent_pos;
+                    let base = name.rsplit('/').next().unwrap_or(name);
+
+                    let child_in_stud = in_stud || is_stud_primitive(base);
+
+                    // Clean-room connector & tube observation
+                    observe_primitive(base, world_rot, world_pos, out_conns, out_tubes);
+
+                    let det_neg = rot.determinant() < 0.0;
+                    let child_invert = parent_invert ^ invert_next ^ det_neg;
+                    invert_next = false;
+
+                    // First check embedded blocks inside the current MPD-wrapped `.dat`, then library files.
+                    if current_file.blocks.contains_key(name) {
+                        if !stack.iter().any(|s| s == name) {
+                            stack.push(name.clone());
+                            self.eval_block(
+                                current_file,
+                                name,
+                                world_rot,
+                                world_pos,
+                                col,
+                                child_invert,
+                                child_in_stud,
+                                stack,
+                                out_tris,
+                                out_conns,
+                                out_tubes,
+                            );
+                            stack.pop();
+                        }
+                    } else if let Some(sub_path) = self.resolve(name) {
+                        if !stack.iter().any(|s| s == name) {
+                            if let Some(sub_pf) = self.load_parsed(sub_path) {
+                                stack.push(name.clone());
+                                self.eval_block(
+                                    &sub_pf,
+                                    &sub_pf.root,
+                                    world_rot,
+                                    world_pos,
+                                    col,
+                                    child_invert,
+                                    child_in_stud,
+                                    stack,
+                                    out_tris,
+                                    out_conns,
+                                    out_tubes,
+                                );
+                                stack.pop();
+                            }
+                        }
+                    }
+                }
+                ParsedCmd::Tri { color, v0, v1, v2 } => {
+                    let col = if *color == 16 { parent_color } else { *color };
+                    let wa = parent_rot * *v0 + parent_pos;
+                    let wb = parent_rot * *v1 + parent_pos;
+                    let wc = parent_rot * *v2 + parent_pos;
+                    let flip = parent_invert ^ (!bfc_ccw);
+                    if flip {
+                        out_tris.push(Triangle {
+                            v0: wa,
+                            v1: wc,
+                            v2: wb,
+                            color: col,
+                            is_stud: in_stud,
+                        });
+                    } else {
+                        out_tris.push(Triangle {
+                            v0: wa,
+                            v1: wb,
+                            v2: wc,
+                            color: col,
+                            is_stud: in_stud,
+                        });
+                    }
+                    invert_next = false;
+                }
+                ParsedCmd::Quad {
+                    color,
+                    v0,
+                    v1,
+                    v2,
+                    v3,
+                } => {
+                    let col = if *color == 16 { parent_color } else { *color };
+                    let wa = parent_rot * *v0 + parent_pos;
+                    let wb = parent_rot * *v1 + parent_pos;
+                    let wc = parent_rot * *v2 + parent_pos;
+                    let wd = parent_rot * *v3 + parent_pos;
+                    let flip = parent_invert ^ (!bfc_ccw);
+                    if flip {
+                        out_tris.push(Triangle {
+                            v0: wa,
+                            v1: wc,
+                            v2: wb,
+                            color: col,
+                            is_stud: in_stud,
+                        });
+                        out_tris.push(Triangle {
+                            v0: wa,
+                            v1: wd,
+                            v2: wc,
+                            color: col,
+                            is_stud: in_stud,
+                        });
+                    } else {
+                        out_tris.push(Triangle {
+                            v0: wa,
+                            v1: wb,
+                            v2: wc,
+                            color: col,
+                            is_stud: in_stud,
+                        });
+                        out_tris.push(Triangle {
+                            v0: wa,
+                            v1: wc,
+                            v2: wd,
+                            color: col,
+                            is_stud: in_stud,
+                        });
+                    }
+                    invert_next = false;
+                }
+            }
+        }
+    }
+}
+
+/// Block-aware LDraw/MPD parser honoring preamble discard before `0 FILE` and `0 NOFILE`.
+fn parse_ldraw_text(text: &str) -> ParsedFile {
+    // Detect whether this file uses MPD `0 FILE` blocks.
+    let has_mpd = text.lines().any(|l| {
+        let t = l.trim();
+        t.starts_with("0 FILE ") || t.starts_with("0 file ")
+    });
+
+    let mut blocks: FxHashMap<String, ParsedBlock> = FxHashMap::default();
+    let mut root: Option<String> = None;
+    let mut active: Option<String> = if has_mpd {
+        None // Discard MPD preamble before first `0 FILE` per spec
+    } else {
+        let r = "__root__".to_string();
+        root = Some(r.clone());
+        blocks.insert(
+            r.clone(),
+            ParsedBlock {
+                raw_title: String::new(),
+                bfc_certified: false,
+                cmds: Vec::new(),
+            },
+        );
+        Some(r)
+    };
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if has_mpd {
+            if let Some(rest) = line
+                .strip_prefix("0 FILE ")
+                .or_else(|| line.strip_prefix("0 file "))
+            {
+                let name = normalize_ref(rest);
+                if root.is_none() {
+                    root = Some(name.clone());
+                }
+                blocks.entry(name.clone()).or_insert_with(|| ParsedBlock {
+                    raw_title: String::new(),
+                    bfc_certified: false,
+                    cmds: Vec::new(),
+                });
+                active = Some(name);
+                continue;
+            }
+            if line.eq_ignore_ascii_case("0 NOFILE") {
+                active = None;
+                continue;
+            }
+        }
+
+        let Some(ref cur_name) = active else {
+            continue;
+        };
+        let block = blocks.get_mut(cur_name).unwrap();
+
+        let mut toks = line.split_whitespace();
+        let Some(code) = toks.next() else { continue };
+
+        match code {
+            "0" => {
+                if block.raw_title.is_empty() {
+                    let rest = line.strip_prefix("0 ").unwrap_or("").trim();
+                    if !rest.is_empty()
+                        && !rest.starts_with("Name:")
+                        && !rest.starts_with("Author:")
+                        && !rest.starts_with('!')
+                        && !rest.starts_with("BFC")
+                    {
+                        block.raw_title = rest.to_string();
+                    }
+                }
+                if let Some(tok1) = toks.next() {
+                    if tok1.eq_ignore_ascii_case("BFC") {
+                        for t in toks {
+                            if t.eq_ignore_ascii_case("CERTIFY") {
+                                block.bfc_certified = true;
+                            } else if t.eq_ignore_ascii_case("NOCERTIFY") {
+                                block.bfc_certified = false;
+                            } else if t.eq_ignore_ascii_case("CW") {
+                                block.cmds.push(ParsedCmd::BfcCcw(false));
+                            } else if t.eq_ignore_ascii_case("CCW") {
+                                block.cmds.push(ParsedCmd::BfcCcw(true));
+                            } else if t.eq_ignore_ascii_case("INVERTNEXT") {
+                                block.cmds.push(ParsedCmd::BfcInvertNext);
+                            }
+                        }
+                    }
+                }
+            }
+            "1" => {
+                let vals: Vec<&str> = toks.collect();
+                if vals.len() < 14 {
+                    continue;
+                }
+                let color = parse_color(vals[0]);
+                let (Ok(tx), Ok(ty), Ok(tz)) = (
+                    vals[1].parse::<f32>(),
+                    vals[2].parse::<f32>(),
+                    vals[3].parse::<f32>(),
+                ) else {
+                    continue;
+                };
+                let mut m = [0.0f32; 9];
+                let mut ok = true;
+                for (idx, s) in vals[4..13].iter().enumerate() {
+                    match s.parse::<f32>() {
+                        Ok(v) => m[idx] = v,
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                let rot = Mat3::from_cols(
+                    Vec3::new(m[0], m[3], m[6]),
+                    Vec3::new(m[1], m[4], m[7]),
+                    Vec3::new(m[2], m[5], m[8]),
+                );
+                let name = normalize_ref(&vals[13..].join(" "));
+                block.cmds.push(ParsedCmd::Subfile {
+                    color,
+                    pos: Vec3::new(tx, ty, tz),
+                    rot,
+                    name,
+                });
+            }
+            "3" => {
+                let vals: Vec<&str> = toks.collect();
+                if vals.len() < 10 {
+                    continue;
+                }
+                if let (Some(v0), Some(v1), Some(v2)) = (
+                    parse_vec3(&vals[1..4]),
+                    parse_vec3(&vals[4..7]),
+                    parse_vec3(&vals[7..10]),
+                ) {
+                    block.cmds.push(ParsedCmd::Tri {
+                        color: parse_color(vals[0]),
+                        v0,
+                        v1,
+                        v2,
+                    });
+                }
+            }
+            "4" => {
+                let vals: Vec<&str> = toks.collect();
+                if vals.len() < 13 {
+                    continue;
+                }
+                if let (Some(v0), Some(v1), Some(v2), Some(v3)) = (
+                    parse_vec3(&vals[1..4]),
+                    parse_vec3(&vals[4..7]),
+                    parse_vec3(&vals[7..10]),
+                    parse_vec3(&vals[10..13]),
+                ) {
+                    block.cmds.push(ParsedCmd::Quad {
+                        color: parse_color(vals[0]),
+                        v0,
+                        v1,
+                        v2,
+                        v3,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    ParsedFile {
+        root: root.unwrap_or_else(|| "__root__".to_string()),
+        blocks,
+    }
+}
+
+fn is_stud_primitive(base: &str) -> bool {
+    matches!(
+        base,
+        "stud.dat" | "stud2.dat" | "stud2a.dat" | "stud10.dat" | "stud15.dat" | "stud17a.dat"
+    ) || (base.starts_with("studp") && base.ends_with(".dat"))
+}
+
+fn observe_primitive(
+    base: &str,
+    rot: Mat3,
+    pos: Vec3,
+    out_conns: &mut Vec<Connector>,
+    out_tubes: &mut Vec<(Vec3, Vec3, bool)>,
+) {
+    if is_stud_primitive(base) {
+        let axis = (rot * -Vec3::Y).normalize_or_zero();
+        if axis.length_squared() > 0.5 {
+            out_conns.push(Connector {
+                pos,
+                axis,
+                kind: ConnectorKind::Stud,
+                radius: 6.0,
+            });
+        }
+        return;
+    }
+
+    match base {
+        // Underside tubes sit BETWEEN stud grid sites; record for lattice anti-stud inference!
+        "stud4.dat" | "stud4a.dat" | "4-4tube.dat" => {
+            let axis = (rot * Vec3::Y).normalize_or_zero();
+            if axis.length_squared() > 0.5 {
+                out_tubes.push((pos, axis, false));
+            }
+        }
+        "stud3.dat" => {
+            let axis = (rot * Vec3::Y).normalize_or_zero();
+            if axis.length_squared() > 0.5 {
+                out_tubes.push((pos, axis, true));
+            }
+        }
+        "peghole.dat" | "connhole.dat" => {
+            let axis = (rot * Vec3::Y).normalize_or_zero();
+            if axis.length_squared() > 0.5 {
+                out_conns.push(Connector {
+                    pos,
+                    axis,
+                    kind: ConnectorKind::PinHole,
+                    radius: 6.1,
+                });
+            }
+        }
+        "axlehol4.dat" | "axlehol8.dat" | "axlehole.dat" => {
+            let axis = (rot * Vec3::Y).normalize_or_zero();
+            if axis.length_squared() > 0.5 {
+                out_conns.push(Connector {
+                    pos,
+                    axis,
+                    kind: ConnectorKind::AxleHole,
+                    radius: 6.0,
+                });
+            }
+        }
+        "axle.dat" => {
+            let axis = (rot * Vec3::Y).normalize_or_zero();
+            if axis.length_squared() > 0.5 {
+                out_conns.push(Connector {
+                    pos,
+                    axis,
+                    kind: ConnectorKind::Axle,
+                    radius: 6.0,
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Derive physical underside AntiStud receptors on the 20-LDU stud lattice from tube primitives
+/// (`stud4`/`stud4a` -> 4 surrounding ±10 LDU corners; `stud3` -> 2 adjacent ±10 LDU sites along
+/// the 1xN brick axis) placed at the part's bottom plane (`bbox_max.y`) with outward axis `+Y`
+/// (antiparallel to a lower brick's `-Y` stud!).
+fn infer_antistud_receptors(
+    tris: &[Triangle],
+    tubes: &[(Vec3, Vec3, bool)],
+    conns: &mut Vec<Connector>,
+) {
+    if tris.is_empty() {
+        return;
+    }
+    let mut bmin = Vec3::splat(f32::INFINITY);
+    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+    for t in tris {
+        if !t.is_stud {
+            bmin = bmin.min(t.v0).min(t.v1).min(t.v2);
+            bmax = bmax.max(t.v0).max(t.v1).max(t.v2);
+        }
+    }
+    if !bmax.y.is_finite() {
+        return;
+    }
+    let bottom_y = bmax.y;
+    let margin = 1.5f32;
+
+    for &(tpos, taxis, is_post) in tubes {
+        // Only infer standard vertical underside clutch sites (axis roughly +Y/-Y)
+        if taxis.y.abs() < 0.95 {
+            continue;
+        }
+        if !is_post {
+            // 2-wide hollow tube: sits at the center of 4 stud grid cells at (+/-10, bottom_y, +/-10)
+            for dx in [-10.0f32, 10.0] {
+                for dz in [-10.0f32, 10.0] {
+                    let p = Vec3::new(tpos.x + dx, bottom_y, tpos.z + dz);
+                    if p.x >= bmin.x + margin
+                        && p.x <= bmax.x - margin
+                        && p.z >= bmin.z + margin
+                        && p.z <= bmax.z - margin
+                    {
+                        conns.push(Connector {
+                            pos: p,
+                            axis: Vec3::Y,
+                            kind: ConnectorKind::AntiStud,
+                            radius: 6.0,
+                        });
+                    }
+                }
+            }
+        } else {
+            // 1-wide solid post (`stud3`): sits between two adjacent studs along the longer horizontal axis
+            let ext_x = bmax.x - bmin.x;
+            let ext_z = bmax.z - bmin.z;
+            let offsets: [(f32, f32); 2] = if ext_x >= ext_z {
+                [(-10.0, 0.0), (10.0, 0.0)]
+            } else {
+                [(0.0, -10.0), (0.0, 10.0)]
+            };
+            for (dx, dz) in offsets {
+                let p = Vec3::new(tpos.x + dx, bottom_y, tpos.z + dz);
+                if p.x >= bmin.x + margin
+                    && p.x <= bmax.x - margin
+                    && p.z >= bmin.z + margin
+                    && p.z <= bmax.z - margin
+                {
+                    conns.push(Connector {
+                        pos: p,
+                        axis: Vec3::Y,
+                        kind: ConnectorKind::AntiStud,
+                        radius: 6.0,
+                    });
+                }
+            }
+        }
+    }
+
+    // 1x1 bricks/plates have no tube primitive at all: if footprint is ~20x20 and height >= 8 LDU
+    // with a top stud at (sx, 0, sz), infer a single underside AntiStud at (sx, bottom_y, sz).
+    if tubes.is_empty() {
+        let ext_x = bmax.x - bmin.x;
+        let ext_z = bmax.z - bmin.z;
+        let ext_y = bmax.y - bmin.y;
+        if (18.0..=22.0).contains(&ext_x) && (18.0..=22.0).contains(&ext_z) && ext_y >= 7.5 {
+            let studs: Vec<Vec3> = conns
+                .iter()
+                .filter(|c| c.kind == ConnectorKind::Stud && c.axis.y < -0.95)
+                .map(|c| c.pos)
+                .collect();
+            for s in studs {
+                conns.push(Connector {
+                    pos: Vec3::new(s.x, bottom_y, s.z),
+                    axis: Vec3::Y,
+                    kind: ConnectorKind::AntiStud,
+                    radius: 6.0,
+                });
+            }
+        }
+    }
+}
+
+fn dedup_connectors(conns: &mut Vec<Connector>) {
+    let mut kept: Vec<Connector> = Vec::with_capacity(conns.len());
+    'outer: for c in conns.drain(..) {
+        for k in &kept {
+            if k.kind == c.kind
+                && k.pos.distance_squared(c.pos) < 2.25
+                && k.axis.dot(c.axis) > 0.96
+            {
+                continue 'outer;
+            }
+        }
+        kept.push(c);
+    }
+    *conns = kept;
+}
+
+fn index_dir(
+    dir: &Path,
+    prefix: &str,
+    record_top_parts: bool,
+    files: &mut FxHashMap<String, PathBuf>,
+    top_parts: &mut FxHashSet<String>,
+) -> Result<()> {
+    for entry in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(fname) = entry.file_name().to_str().map(|s| s.to_ascii_lowercase()) else {
+            continue;
+        };
+        if !fname.ends_with(".dat") {
+            continue;
+        }
+        let key = format!("{prefix}{fname}");
+        files.entry(key).or_insert(path);
+        if record_top_parts {
+            let id = fname.trim_end_matches(".dat").to_string();
+            top_parts.insert(id);
+        }
+    }
+    Ok(())
+}
+
+fn parse_vec3(s: &[&str]) -> Option<Vec3> {
+    Some(Vec3::new(
+        s[0].parse::<f32>().ok()?,
+        s[1].parse::<f32>().ok()?,
+        s[2].parse::<f32>().ok()?,
+    ))
+}
+
+fn parse_color(s: &str) -> i32 {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        i32::from_str_radix(hex, 16).unwrap_or(16)
+    } else {
+        s.parse::<i32>().unwrap_or(16)
+    }
+}
+
+fn parse_ldconfig(path: &Path, out: &mut FxHashMap<i32, [u8; 3]>) -> Result<()> {
+    let text = fs::read_to_string(path)?;
+    let re = regex::Regex::new(r"!COLOUR\s+\S+\s+CODE\s+(\d+)\s+VALUE\s+#([0-9A-Fa-f]{6})")?;
+    for line in text.lines() {
+        if let Some(cap) = re.captures(line) {
+            if let Ok(code) = cap[1].parse::<i32>() {
+                let hex = &cap[2];
+                if let (Ok(r), Ok(g), Ok(b)) = (
+                    u8::from_str_radix(&hex[0..2], 16),
+                    u8::from_str_radix(&hex[2..4], 16),
+                    u8::from_str_radix(&hex[4..6], 16),
+                ) {
+                    out.insert(code, [r, g, b]);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rebrickable part->color availability map loaded from `elements.csv.gz` or `elements.csv`.
+#[derive(Debug, Default)]
+pub struct RebrickableColors {
+    map: FxHashMap<String, Vec<u16>>,
+}
+
+impl RebrickableColors {
+    pub fn load(path: &Path) -> Result<Self> {
+        let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let reader: Box<dyn BufRead> = if path.extension().is_some_and(|e| e == "gz") {
+            Box::new(BufReader::new(GzDecoder::new(file)))
+        } else {
+            Box::new(BufReader::new(file))
+        };
+
+        let mut lines = reader.lines();
+        let header = lines
+            .next()
+            .context("empty elements.csv")??
+            .to_ascii_lowercase();
+        let cols: Vec<&str> = header.split(',').map(|s| s.trim()).collect();
+        let part_col = cols
+            .iter()
+            .position(|&c| c == "part_num")
+            .context("missing part_num column")?;
+        let color_col = cols
+            .iter()
+            .position(|&c| c == "color_id")
+            .context("missing color_id column")?;
+
+        let mut sets: FxHashMap<String, FxHashSet<u16>> = FxHashMap::default();
+        for line in lines {
+            let line = line?;
+            let fields: Vec<&str> = line.split(',').collect();
+            if fields.len() <= part_col.max(color_col) {
+                continue;
+            }
+            let part = fields[part_col].trim().to_ascii_lowercase();
+            if let Ok(cid) = fields[color_col].trim().parse::<u16>() {
+                sets.entry(part).or_default().insert(cid);
+            }
+        }
+
+        let map = sets
+            .into_iter()
+            .map(|(k, v)| {
+                let mut vec: Vec<u16> = v.into_iter().collect();
+                vec.sort_unstable();
+                (k, vec)
+            })
+            .collect();
+
+        Ok(Self { map })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub fn colors_for(&self, part_id: &str) -> Vec<u16> {
+        let low = part_id.to_ascii_lowercase();
+        let stripped = low.trim_end_matches(['a', 'b']);
+        let mut out = FxHashSet::default();
+        if let Some(v) = self.map.get(&low) {
+            out.extend(v.iter().copied());
+        }
+        if stripped != low {
+            if let Some(v) = self.map.get(stripped) {
+                out.extend(v.iter().copied());
+            }
+        }
+        let mut v: Vec<u16> = out.into_iter().collect();
+        v.sort_unstable();
+        v
+    }
+}
+
+/// Load a flat or multi-file `.ldr` / `.mpd` assembly into world-space `PlacedPart`s.
+/// Honors LDraw MPD preamble discard before the first `0 FILE` and stops blocks at `0 NOFILE`.
+pub fn load_model(path: &Path) -> Result<Vec<PlacedPart>> {
+    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    load_model_str(&text)
+}
+
+/// Parse an `.ldr` / `.mpd` model from text.
+pub fn load_model_str(text: &str) -> Result<Vec<PlacedPart>> {
+    let parsed = parse_ldraw_text(text);
+    let mut out = Vec::new();
+    let mut stack = Vec::new();
+    walk_model_parsed(
+        &parsed,
+        &parsed.root,
+        Mat3::IDENTITY,
+        Vec3::ZERO,
+        16,
+        &mut stack,
+        &mut out,
+    );
+    Ok(out)
+}
+
+fn walk_model_parsed(
+    parsed: &ParsedFile,
+    block_name: &str,
+    parent_rot: Mat3,
+    parent_pos: Vec3,
+    parent_col: i32,
+    stack: &mut Vec<String>,
+    out: &mut Vec<PlacedPart>,
+) {
+    if stack.len() >= 18 {
+        return;
+    }
+    let Some(block) = parsed.blocks.get(block_name) else {
+        return;
+    };
+    for cmd in &block.cmds {
+        let ParsedCmd::Subfile {
+            color,
+            pos,
+            rot,
+            name,
+        } = cmd
+        else {
+            continue;
+        };
+        let col = if *color == 16 { parent_col } else { *color };
+        let world_rot = parent_rot * *rot;
+        let world_pos = parent_rot * *pos + parent_pos;
+
+        // Expand any embedded MPD submodel (including embedded `.dat` submodels!)
+        if parsed.blocks.contains_key(name) && !stack.iter().any(|s| s == name) {
+            stack.push(name.clone());
+            walk_model_parsed(parsed, name, world_rot, world_pos, col, stack, out);
+            stack.pop();
+        } else {
+            let part_id = name
+                .rsplit('/')
+                .next()
+                .unwrap_or(name)
+                .trim_end_matches(".dat")
+                .to_string();
+            let c0 = world_rot.x_axis;
+            let c1 = world_rot.y_axis;
+            let c2 = world_rot.z_axis;
+            out.push(PlacedPart {
+                part_id,
+                color: col,
+                rot: [[c0.x, c1.x, c2.x], [c0.y, c1.y, c2.y], [c0.z, c1.z, c2.z]],
+                pos: world_pos.to_array(),
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mpd_preamble_and_nofile() {
+        let with_comment = "0 comment before file\n0 FILE main.ldr\n1 16 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n1 16 0 -24 0 1 0 0 0 1 0 0 0 1 3001.dat\n";
+        assert_eq!(load_model_str(with_comment).unwrap().len(), 2);
+
+        let with_nofile = "0 FILE main.ldr\n1 16 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n0 NOFILE\n1 16 0 -24 0 1 0 0 0 1 0 0 0 1 3001.dat\n";
+        assert_eq!(load_model_str(with_nofile).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_mpd_embedded_dat_submodel() {
+        let mpd = "\
+0 FILE main.ldr
+1 4 0 0 0 1 0 0 0 1 0 0 0 1 custom.dat
+0 NOFILE
+0 FILE custom.dat
+1 16 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat
+1 16 0 -24 0 1 0 0 0 1 0 0 0 1 3001.dat
+0 NOFILE
+";
+        let m = load_model_str(mpd).unwrap();
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[0].color, 4);
+    }
+}
