@@ -35,9 +35,7 @@ pub struct PlacedSolid {
     pub min: Vec3,
     pub max: Vec3,
     rot: Mat3,
-    /// Sorted by `aabb_min.x`.
     boxes: Vec<WorldBox>,
-    widest: f32,
 }
 
 impl PlacedSolid {
@@ -49,11 +47,9 @@ impl PlacedSolid {
             hi = hi.max(b.max());
         }
         let outer = WorldBox::new(lo, hi, rot, pos, shrink)?;
-        let mut boxes: Vec<WorldBox> =
+        let boxes =
             boxes.iter().filter_map(|b| WorldBox::new(b.min(), b.max(), rot, pos, shrink)).collect();
-        boxes.sort_unstable_by(|p, q| p.aabb_min.x.total_cmp(&q.aabb_min.x));
-        let widest = boxes.iter().map(|b| b.aabb_max.x - b.aabb_min.x).fold(0.0, f32::max);
-        Some(Self { min: outer.aabb_min, max: outer.aabb_max, rot, boxes, widest })
+        Some(Self { min: outer.aabb_min, max: outer.aabb_max, rot, boxes })
     }
 
     /// Do the bounding boxes come within `margin` of each other?
@@ -75,33 +71,73 @@ impl PlacedSolid {
             rel_r.y_axis.abs() + Vec3::splat(1e-5),
             rel_r.z_axis.abs() + Vec3::splat(1e-5),
         );
-        let (lo, hi) = (other.min.max(self.min + by), other.max.min(self.max + by));
-        let mut depth = 0.0f32;
-        for a in &self.boxes {
-            let (a_min, a_max) = (a.aabb_min + by, a.aabb_max + by);
-            if !aabb_overlap(a_min, a_max, lo, hi) {
-                continue;
+        // From here on `other` is moved by -by instead
+        let (lo, hi) = ((other.min - by).max(self.min), (other.max - by).min(self.max));
+        let a = self.boxes.iter().filter(|a| aabb_overlap(a.aabb_min, a.aabb_max, lo, hi)).collect();
+        let b = other
+            .boxes
+            .iter()
+            .filter(|b| aabb_overlap(b.aabb_min - by, b.aabb_max - by, lo, hi))
+            .collect();
+        let pair = |a: &WorldBox, b: &WorldBox| {
+            if !aabb_overlap(a.aabb_min, a.aabb_max, b.aabb_min - by, b.aabb_max - by) {
+                return 0.0;
             }
-            let first = other.boxes.partition_point(|b| b.aabb_min.x < a_min.x - other.widest);
-            for b in &other.boxes[first..] {
-                if b.aabb_min.x > a_max.x {
+            let d = b.center - (a.center + by);
+            let t = Vec3::new(d.dot(self.rot.x_axis), d.dot(self.rot.y_axis), d.dot(self.rot.z_axis));
+            obb_sat_fast(t, a.half, b.half, rel_r, abs_r).unwrap_or(0.0)
+        };
+        deepest(a, b, by, lo, hi, enough, &pair)
+    }
+}
+
+/// Largest `pair` depth between the boxes `a` and `b` (moved by `-by`) that meet in `[lo, hi]`. Halves the
+/// space until few are left on one side: large curved parts have tens of thousands of boxes.
+fn deepest(
+    a: Vec<&WorldBox>,
+    b: Vec<&WorldBox>,
+    by: Vec3,
+    lo: Vec3,
+    hi: Vec3,
+    enough: f32,
+    pair: &impl Fn(&WorldBox, &WorldBox) -> f32,
+) -> f32 {
+    let mut depth = 0.0f32;
+    if a.len().min(b.len()) > 4 {
+        let size = hi - lo;
+        let k = (0..3).max_by(|&i, &j| size[i].total_cmp(&size[j])).unwrap();
+        let mid = 0.5 * (lo[k] + hi[k]);
+        let half = |up: bool| {
+            let on_side = |min: f32, max: f32| if up { max >= mid } else { min <= mid };
+            let of_a = |a: &&&WorldBox| on_side(a.aabb_min[k], a.aabb_max[k]);
+            let of_b = |b: &&&WorldBox| on_side(b.aabb_min[k] - by[k], b.aabb_max[k] - by[k]);
+            let (mut lo, mut hi) = (lo, hi);
+            if up { lo[k] = mid } else { hi[k] = mid }
+            let a: Vec<&WorldBox> = a.iter().filter(of_a).copied().collect();
+            let b: Vec<&WorldBox> = b.iter().filter(of_b).copied().collect();
+            (a, b, lo, hi)
+        };
+        let halves = [half(false), half(true)];
+        // Pointless once most boxes reach across the middle
+        if halves.iter().map(|h| h.0.len() * h.1.len()).sum::<usize>() < a.len() * b.len() * 19 / 20 {
+            for (a, b, lo, hi) in halves {
+                depth = depth.max(deepest(a, b, by, lo, hi, enough, pair));
+                if depth > enough {
                     break;
                 }
-                if aabb_overlap(a_min, a_max, b.aabb_min, b.aabb_max) {
-                    let d = b.center - (a.center + by);
-                    let t =
-                        Vec3::new(d.dot(self.rot.x_axis), d.dot(self.rot.y_axis), d.dot(self.rot.z_axis));
-                    if let Some(d) = obb_sat_fast(t, a.half, b.half, rel_r, abs_r) {
-                        depth = depth.max(d);
-                        if depth > enough {
-                            return depth;
-                        }
-                    }
-                }
+            }
+            return depth;
+        }
+    }
+    for a in &a {
+        for b in &b {
+            depth = depth.max(pair(a, b));
+            if depth > enough {
+                return depth;
             }
         }
-        depth
     }
+    depth
 }
 
 /// The inside of all obstacles as voxels: rejects most blocked poses after a few skin points, long

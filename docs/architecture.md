@@ -27,7 +27,7 @@ All sections are 64-byte aligned for direct zero-copy `mmap` slicing (`bytemuck:
 | `fine` | `SkinPoint` | **16 B** | 1024 stratified skin points/part |
 | `outlines` | `OutlineView` | 640 B | 3 orthographic views/part: `64×64` bitmask, centroid, PCA aspect ratio, 32 DC-normalized radial Fourier bins |
 | `connectors` | `ConnectorRecord` | 32 B | Local `pos`, unit `axis`, `kind` (`Stud`, `AntiStud`, `PinHole`, `AxleHole`, `Axle`, `Pin`, `Bar`, `BarHole` (clips as well), `Ball`, `BallSocket`, `Hinge` (half of a click hinge)), `half_len`: pins, axles and holes are segments around `pos`, studs and anti-studs points |
-| `boxes` | `SolidBox` | 12 B | Boxes inside the part's plastic, studs included, holes and hollows left empty (`solid.rs`), largest first, up to 4096 per part, in 1/32 LDU |
+| `boxes` | `SolidBox` | 12 B | Boxes inside the part's plastic, studs included, holes and hollows left empty (`solid.rs`), largest first, in 1/32 LDU |
 | `color_ovf` | `u16` | 2 B | Overflow color IDs `>= 256` |
 
 Renamed parts (`~Moved to`), obsolete ones and subparts (`~`), aliases (`=`), the positions of a moving part (`80028-f1`) and parts longer than 640 LDU are baked as **lookup only**: `check_model` finds them under their own ID, searches skip them. A printed or stickered part (`71711p01`, `3069bd01`) that is not in the atlas is looked up as the plain one, which has the same shape.

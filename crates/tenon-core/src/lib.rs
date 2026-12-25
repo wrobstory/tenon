@@ -1442,19 +1442,17 @@ pub trait ComputeBackend: Send + Sync {
             bail!("this atlas does not know mirror images; rebuild it with `tenon build-atlas`");
         }
         let candidates = filter_candidates(atlas, query)?;
-        let mut missing_obstacles = Vec::new();
-        let mut obstacles = Vec::with_capacity(query.obstacles.len());
-        for o in &query.obstacles {
-            match atlas.part_index(&o.part_id) {
-                Some(i) => obstacles.extend(PlacedSolid::new(
-                    atlas.part_boxes(i),
-                    row_major_to_mat3(o.rot),
-                    Vec3::from_array(o.pos),
-                    DEFAULT_TOLERANCE_LDU,
-                )),
-                None => missing_obstacles.push(o.part_id.clone()),
-            }
-        }
+        let obstacles: Vec<PlacedSolid> = query
+            .obstacles
+            .par_iter()
+            .filter_map(|o| {
+                let boxes = atlas.part_boxes(atlas.part_index(&o.part_id)?);
+                let (rot, pos) = (row_major_to_mat3(o.rot), Vec3::from_array(o.pos));
+                PlacedSolid::new(boxes, rot, pos, DEFAULT_TOLERANCE_LDU)
+            })
+            .collect();
+        let missing = query.obstacles.iter().filter(|o| atlas.part_index(&o.part_id).is_none());
+        let mut missing_obstacles: Vec<String> = missing.map(|o| o.part_id.clone()).collect();
         missing_obstacles.sort_unstable();
         missing_obstacles.dedup();
 

@@ -86,7 +86,7 @@ pub fn overlap_depths(
 ) -> OverlapReport {
     let solids = |parts: &[PlacedPart]| -> Vec<PlacedSolid> {
         parts
-            .iter()
+            .par_iter()
             .filter_map(|p| {
                 let boxes = atlas.part_boxes(atlas.part_index(&p.part_id)?);
                 PlacedSolid::new(boxes, row_major_to_mat3(p.rot), Vec3::from_array(p.pos), tolerance_ldu)
@@ -137,7 +137,15 @@ pub fn check_model(atlas: &Atlas, model: &[PlacedPart], tolerance_ldu: f32) -> M
     let mut conns: Vec<InternalConnector> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
 
-    for (pi, placed) in model.iter().enumerate() {
+    // Large curved parts have tens of thousands of boxes
+    let solids: Vec<Option<PlacedSolid>> = model
+        .par_iter()
+        .map(|p| {
+            let boxes = atlas.part_boxes(atlas.part_index(&p.part_id)?);
+            PlacedSolid::new(boxes, row_major_to_mat3(p.rot), Vec3::from_array(p.pos), tolerance_ldu)
+        })
+        .collect();
+    for ((pi, placed), solid) in model.iter().enumerate().zip(solids) {
         let rot = row_major_to_mat3(placed.rot);
         let pos = Vec3::from_array(placed.pos);
         let Some(aidx) = atlas.part_index(&placed.part_id) else {
@@ -146,7 +154,7 @@ pub fn check_model(atlas: &Atlas, model: &[PlacedPart], tolerance_ldu: f32) -> M
         };
 
         let boxes = atlas.part_boxes(aidx);
-        if let Some(solid) = PlacedSolid::new(boxes, rot, pos, tolerance_ldu) {
+        if let Some(solid) = solid {
             placed_boxes.push(PlacedBoxes {
                 index: pi,
                 solid,

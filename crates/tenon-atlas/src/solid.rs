@@ -22,8 +22,6 @@ const VOXEL: f32 = 1.0;
 const SMALL_PART_VOXELS: f32 = 600_000.0;
 /// Larger parts get larger voxels.
 const MAX_VOXELS: f32 = 8_000_000.0;
-/// Keeps the largest boxes of parts that would need more.
-const MAX_BOXES: usize = 4096;
 
 /// The surface inside one voxel.
 struct Patch {
@@ -239,7 +237,6 @@ fn boxes_at(tris: &[[Vec3; 3]], lo: Vec3, hi: Vec3, h: f32) -> Vec<SolidBox> {
         }
     }
     found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    found.truncate(MAX_BOXES);
     found.iter().map(|&(_, a, b)| g.to_ldu(a, b)).collect()
 }
 
@@ -284,6 +281,32 @@ mod tests {
             }
             assert!(out < 0.3 && hole < 0.3, "box corners outside the plastic: {out} {hole}");
             assert!(volume > 0.4 * 30.0 * std::f32::consts::PI * (ro * ro - ri * ri), "{volume}");
+        }
+    }
+
+    #[test]
+    fn test_curved_shell_has_no_gaps() {
+        // Half a hollow ball, as thick as a windscreen: thousands of small boxes
+        const N: usize = 24;
+        let on = |r: f32, i: usize, j: usize| {
+            let (a, b) = (i as f32 * 2.0 * std::f32::consts::PI / N as f32, j as f32 * 0.5 * std::f32::consts::PI / N as f32);
+            r * Vec3::new(b.cos() * a.cos(), -b.sin(), b.cos() * a.sin())
+        };
+        let (ro, ri) = (70.0, 66.0);
+        let mut tris = Vec::new();
+        for i in 0..N {
+            for j in 0..N {
+                for r in [ro, ri] {
+                    tris.extend(quad(on(r, i, j), on(r, i + 1, j), on(r, i + 1, j + 1), on(r, i, j + 1)));
+                }
+            }
+            tris.extend(quad(on(ro, i, 0), on(ro, i + 1, 0), on(ri, i + 1, 0), on(ri, i, 0)));
+        }
+        let boxes = solid_boxes(&tris);
+        for (i, j) in (0..N * N).map(|k| (k / N, k % N)) {
+            let p = 0.25 * (on(68.0, i, j) + on(68.0, i + 1, j) + on(68.0, i + 1, j + 1) + on(68.0, i, j + 1));
+            let near = boxes.iter().any(|b| (p.clamp(b.min(), b.max()) - p).length() < 1.5);
+            assert!(near, "no solid at {p}, {} boxes", boxes.len());
         }
     }
 }
