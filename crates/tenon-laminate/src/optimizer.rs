@@ -16,7 +16,7 @@ use crate::ffi::{
 };
 use anyhow::{Result, bail};
 use tenon_atlas::Atlas;
-use tenon_core::overlap::{DEFAULT_TOLERANCE_LDU, PlacedSolid};
+use tenon_core::overlap::{DEFAULT_TOLERANCE_LDU, PlacedSolid, SolidContact};
 use tenon_core::{SurfaceGrid, row_major_to_mat3};
 use tenon_cpu::score_points_full;
 use tenon_ldraw::PlacedPart;
@@ -431,7 +431,6 @@ pub fn optimize_assembly_with_grids_and_obstacles(
     let k = parts.len();
     let mut part_indices = Vec::with_capacity(k);
     let mut centers = Vec::with_capacity(k);
-    let mut part_half_diags = Vec::with_capacity(k);
     let mut initial_rt = Vec::with_capacity(k);
     let mut poses = Vec::with_capacity(k);
 
@@ -453,8 +452,6 @@ pub fn optimize_assembly_with_grids_and_obstacles(
             0.5 * (rec.bbox_min[1] + rec.bbox_max[1]) as f64,
             0.5 * (rec.bbox_min[2] + rec.bbox_max[2]) as f64,
         );
-        let half_diag = 0.5
-            * (Vec3::from_array(rec.bbox_max) - Vec3::from_array(rec.bbox_min)).length();
         let r_init = row_major_to_dmat3(spec.rotation);
         if !(r_init.x_axis.is_finite() && r_init.y_axis.is_finite() && r_init.z_axis.is_finite()) {
             bail!("part[{idx}] (`{}`) has non-finite rotation", spec.part_id);
@@ -479,7 +476,6 @@ pub fn optimize_assembly_with_grids_and_obstacles(
 
         part_indices.push(p_idx);
         centers.push(c_local);
-        part_half_diags.push(half_diag);
         initial_rt.push((r_init, t_init));
         poses.push(LamPose6 {
             rx: w.x,
@@ -593,39 +589,6 @@ pub fn optimize_assembly_with_grids_and_obstacles(
     let use_auto_clearance = cfg.auto_clearance && k > 1 && cfg.auto_clearance_weight > 0.0;
     let use_fixed_obstacles = !obstacle_solids.is_empty() && cfg.obstacle_weight > 0.0;
 
-    // Precompute compact local probe points (box corners + stratified skin) per part for
-    // fixed-obstacle AND inter-part `auto_clearance` solid-box SDF repulsion!
-    let part_obs_probes: Vec<Vec<Vec3>> = if use_fixed_obstacles || use_auto_clearance {
-        (0..k)
-            .map(|i| {
-                let p_idx = part_indices[i];
-                let c_f32 = centers[i].as_vec3();
-                let mut probes = Vec::new();
-                for b in atlas.part_boxes(p_idx).iter().take(24) {
-                    let lo = b.min();
-                    let hi = b.max();
-                    let mid = 0.5 * (lo + hi);
-                    probes.push(mid - c_f32);
-                    for cx in [lo.x, hi.x] {
-                        for cy in [lo.y, hi.y] {
-                            for cz in [lo.z, hi.z] {
-                                probes.push(Vec3::new(cx, cy, cz) - c_f32);
-                            }
-                        }
-                    }
-                }
-                let fine = atlas.part_fine(p_idx);
-                let step = (fine.len() / 128).max(1);
-                for sp in fine.iter().step_by(step) {
-                    probes.push(Vec3::from_array(sp.pos) - c_f32);
-                }
-                probes
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-
     // Helper: gather nearest surface sites from SurfaceGrid (stratified to 256 pts/part for speed)
     let build_samples = |cur_poses: &[LamPose6], outer_iter: usize| -> Vec<LamSampleObs> {
         let tighten = if outer_iter + 2 >= cfg.outer_iters {
@@ -715,106 +678,285 @@ pub fn optimize_assembly_with_grids_and_obstacles(
         obs
     };
 
-    // Helper: refresh active half-space repulsion planes from `PlacedSolid::signed_distance`
+    // Precompute PlacedSolid once for locked assembly parts (avoids rebuilding thousands of
+    // solid boxes on every active-set contact refresh).
+    let locked_solids: Vec<Option<PlacedSolid>> = if use_fixed_obstacles || use_auto_clearance {
+        (0..k)
+            .map(|i| {
+                if parts[i].locked {
+                    let (r_mat, t_centered) = pose6_to_rt(poses[i]);
+                    let t_world = (t_centered - r_mat * centers[i]).as_vec3();
+                    PlacedSolid::new(
+                        atlas.part_boxes(part_indices[i]),
+                        dmat3_to_mat3(r_mat),
+                        t_world,
+                        cfg.obstacle_tolerance_ldu,
+                    )
+                } else {
+                    None
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    // Helper: refresh active half-space repulsion planes from exact OBB SAT box-pair contacts
+    // (`PlacedSolid::contacts`) + globally verified escape directions (`PlacedSolid::escape_vector`)
     // for BOTH stationary `problem.obstacles` AND (when `config.auto_clearance` is true) every
-    // other moving/locked assembly part `j != i` (true solid-box repulsion with zero dead pairs!).
+    // assembly part pair `(i, j)`.
     let build_obstacles = |cur_poses: &[LamPose6]| -> Vec<LamObstaclePush> {
         if !use_fixed_obstacles && !use_auto_clearance {
             return Vec::new();
         }
-        let active_thresh = (cfg.obstacle_margin as f32) + 5.0;
-        let peer_solids: Vec<Option<PlacedSolid>> = if use_auto_clearance {
-            (0..k)
-                .map(|j| {
-                    let (rj, tj_c) = pose6_to_rt(cur_poses[j]);
-                    let tj = (tj_c - rj * centers[j]).as_vec3();
+        const MAX_PAIR_CONTACTS: usize = 10;
+        const PAIR_WEIGHT_SCALE: f64 = 8.0;
+        // Proximity guard band beyond `obstacle_margin`: zero force while `sd >= margin`,
+        // yet catches inner-loop Adam steps before they can cross back into overlap.
+        let active_margin = (cfg.obstacle_margin.max(0.0) as f32) + 3.5;
+
+        let part_frames: Vec<(Mat3, Vec3)> = (0..k)
+            .map(|i| {
+                let (r_mat, t_centered) = pose6_to_rt(cur_poses[i]);
+                (dmat3_to_mat3(r_mat), t_centered.as_vec3())
+            })
+            .collect();
+
+        let moving_solids: Vec<Option<PlacedSolid>> = (0..k)
+            .map(|i| {
+                if parts[i].locked {
+                    None
+                } else {
+                    let (r_mat, t_centered) = pose6_to_rt(cur_poses[i]);
+                    let t_world = (t_centered - r_mat * centers[i]).as_vec3();
                     PlacedSolid::new(
-                        atlas.part_boxes(part_indices[j]),
-                        dmat3_to_mat3(rj),
-                        tj,
+                        atlas.part_boxes(part_indices[i]),
+                        dmat3_to_mat3(r_mat),
+                        t_world,
                         cfg.obstacle_tolerance_ldu,
                     )
-                })
-                .collect()
-        } else {
-            Vec::new()
+                }
+            })
+            .collect();
+        let part_solid = |i: usize| -> Option<&PlacedSolid> {
+            if parts[i].locked {
+                locked_solids[i].as_ref()
+            } else {
+                moving_solids[i].as_ref()
+            }
         };
 
-        let mut out = Vec::new();
-        for i in 0..k {
-            if parts[i].locked {
-                continue;
+        let select_spread = |cands: &[SolidContact], limit: usize| -> Vec<SolidContact> {
+            let mut sorted: Vec<SolidContact> = cands.to_vec();
+            sorted.sort_by(|a, b| b.depth.total_cmp(&a.depth));
+            let mut picked: Vec<SolidContact> = Vec::with_capacity(limit);
+            let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+            for c in &sorted {
+                lo = lo.min(c.point);
+                hi = hi.max(c.point);
             }
-            let (r_mat, t_centered) = pose6_to_rt(cur_poses[i]);
-            let r_f32 = dmat3_to_mat3(r_mat);
-            let t_f32 = t_centered.as_vec3();
-            // Rotation-invariant bounding sphere radius (exact half-diagonal of part bbox)
-            let rad = part_half_diags[i] + active_thresh + 2.0;
-            let pmin = t_f32 - Vec3::splat(rad);
-            let pmax = t_f32 + Vec3::splat(rad);
-            let aabb_near = |o: &PlacedSolid| {
-                o.min.x <= pmax.x
-                    && o.max.x >= pmin.x
-                    && o.min.y <= pmax.y
-                    && o.max.y >= pmin.y
-                    && o.min.z <= pmax.z
-                    && o.max.z >= pmin.z
-            };
-            let mut near_targets: Vec<(&PlacedSolid, f64)> = Vec::new();
-            if use_fixed_obstacles {
-                for obs in &obstacle_solids {
-                    if aabb_near(obs) {
-                        near_targets.push((obs, cfg.obstacle_weight));
+            let min_sep = ((hi - lo).length() / (limit as f32 * 0.75)).clamp(4.0, 24.0);
+            let min_sep2 = min_sep * min_sep;
+            for &c in &sorted {
+                if picked.len() >= limit {
+                    break;
+                }
+                if picked.iter().all(|p| p.point.distance_squared(c.point) >= min_sep2) {
+                    picked.push(c);
+                }
+            }
+            if picked.len() < limit {
+                for &c in &sorted {
+                    if picked.len() >= limit {
+                        break;
+                    }
+                    if picked.iter().all(|p| p.point.distance_squared(c.point) > 1e-2) {
+                        picked.push(c);
                     }
                 }
             }
-            if use_auto_clearance {
-                for (j, ps_opt) in peer_solids.iter().enumerate() {
-                    if j != i {
-                        if let Some(ps) = ps_opt.as_ref() {
-                            if aabb_near(ps) {
-                                near_targets.push((ps, cfg.auto_clearance_weight));
+            picked
+        };
+
+        let mut out = Vec::new();
+        let emit_push = |out: &mut Vec<LamObstaclePush>,
+                         part_idx: usize,
+                         contact_world: Vec3,
+                         plane_p: Vec3,
+                         normal: Vec3,
+                         weight: f64| {
+            let (r_f32, t_f32) = part_frames[part_idx];
+            let lp = r_f32.transpose() * (contact_world - t_f32);
+            out.push(LamObstaclePush {
+                part_idx: part_idx as i32,
+                lx: lp.x as f64,
+                ly: lp.y as f64,
+                lz: lp.z as f64,
+                px: plane_p.x as f64,
+                py: plane_p.y as f64,
+                pz: plane_p.z as f64,
+                nx: normal.x as f64,
+                ny: normal.y as f64,
+                nz: normal.z as f64,
+                margin: cfg.obstacle_margin,
+                weight,
+            });
+        };
+
+        // 1. Stationary obstacle solids
+        if use_fixed_obstacles {
+            for i in 0..k {
+                if parts[i].locked {
+                    continue;
+                }
+                let Some(ps_i) = part_solid(i) else {
+                    continue;
+                };
+                for obs in &obstacle_solids {
+                    if !ps_i.may_touch(obs, active_margin) {
+                        continue;
+                    }
+                    let contacts = ps_i.contacts(obs, active_margin);
+                    if contacts.is_empty() {
+                        continue;
+                    }
+                    let overlapping: Vec<SolidContact> =
+                        contacts.iter().copied().filter(|c| c.depth > 0.0).collect();
+                    let near_clear: Vec<SolidContact> =
+                        contacts.iter().copied().filter(|c| c.depth <= 0.0).collect();
+                    let mut esc_dir: Option<Vec3> = None;
+                    if !overlapping.is_empty() {
+                        if let Some((u_esc, s_clear)) = ps_i.escape_vector(obs, &overlapping) {
+                            esc_dir = Some(u_esc);
+                            let picked = select_spread(&overlapping, MAX_PAIR_CONTACTS);
+                            let w_each = cfg.obstacle_weight
+                                * (PAIR_WEIGHT_SCALE / (picked.len().max(1) as f64));
+                            for c in picked {
+                                emit_push(
+                                    &mut out,
+                                    i,
+                                    c.point,
+                                    c.point + u_esc * s_clear,
+                                    u_esc,
+                                    w_each,
+                                );
                             }
+                        }
+                    }
+                    let valid_near: Vec<SolidContact> = if let Some(u_esc) = esc_dir {
+                        near_clear
+                            .into_iter()
+                            .filter(|c| c.normal.dot(u_esc) >= 0.1)
+                            .collect()
+                    } else {
+                        near_clear
+                    };
+                    if !valid_near.is_empty() {
+                        let picked = select_spread(&valid_near, MAX_PAIR_CONTACTS);
+                        let w_each =
+                            cfg.obstacle_weight * (PAIR_WEIGHT_SCALE / (picked.len().max(1) as f64));
+                        for c in picked {
+                            emit_push(
+                                &mut out,
+                                i,
+                                c.point,
+                                c.point + c.normal * c.depth,
+                                c.normal,
+                                w_each,
+                            );
                         }
                     }
                 }
             }
-            if near_targets.is_empty() {
-                continue;
-            }
-            for &lp in &part_obs_probes[i] {
-                let q = r_f32 * lp + t_f32;
-                let mut best_sd = active_thresh;
-                let mut best_n = Vec3::ZERO;
-                let mut best_w = 0.0f64;
-                for &(obs, w) in &near_targets {
-                    let d_aabb = (q - q.clamp(obs.min, obs.max)).length();
-                    if d_aabb >= best_sd {
+        }
+
+        // 2. Inter-part `auto_clearance`: solve each unordered pair (i, j) once so both moving
+        // parts receive exact anti-parallel escape normals (+u_esc on i, -u_esc on j).
+        if use_auto_clearance {
+            for i in 0..k {
+                let Some(ps_i) = part_solid(i) else {
+                    continue;
+                };
+                for j in (i + 1)..k {
+                    if parts[i].locked && parts[j].locked {
                         continue;
                     }
-                    let (sd, n) = obs.signed_distance(q);
-                    if sd < best_sd && n.length_squared() > 0.5 {
-                        best_sd = sd;
-                        best_n = n;
-                        best_w = w;
+                    let Some(ps_j) = part_solid(j) else {
+                        continue;
+                    };
+                    if !ps_i.may_touch(ps_j, active_margin) {
+                        continue;
                     }
-                }
-                if best_sd < active_thresh && best_n.length_squared() > 0.5 {
-                    let plane_p = q - best_n * best_sd;
-                    out.push(LamObstaclePush {
-                        part_idx: i as i32,
-                        lx: lp.x as f64,
-                        ly: lp.y as f64,
-                        lz: lp.z as f64,
-                        px: plane_p.x as f64,
-                        py: plane_p.y as f64,
-                        pz: plane_p.z as f64,
-                        nx: best_n.x as f64,
-                        ny: best_n.y as f64,
-                        nz: best_n.z as f64,
-                        margin: cfg.obstacle_margin,
-                        weight: best_w,
-                    });
+                    let contacts = ps_i.contacts(ps_j, active_margin);
+                    if contacts.is_empty() {
+                        continue;
+                    }
+                    let both_moving = !parts[i].locked && !parts[j].locked;
+                    let overlapping: Vec<SolidContact> =
+                        contacts.iter().copied().filter(|c| c.depth > 0.0).collect();
+                    let near_clear: Vec<SolidContact> =
+                        contacts.iter().copied().filter(|c| c.depth <= 0.0).collect();
+                    let mut esc_dir: Option<Vec3> = None;
+                    if !overlapping.is_empty() {
+                        if let Some((u_esc, s_clear)) = ps_i.escape_vector(ps_j, &overlapping) {
+                            esc_dir = Some(u_esc);
+                            let push_dist = if both_moving { 0.65 * s_clear } else { s_clear };
+                            let picked = select_spread(&overlapping, MAX_PAIR_CONTACTS);
+                            let w_each = cfg.auto_clearance_weight
+                                * (PAIR_WEIGHT_SCALE / (picked.len().max(1) as f64));
+                            for c in picked {
+                                if !parts[i].locked {
+                                    emit_push(
+                                        &mut out,
+                                        i,
+                                        c.point,
+                                        c.point + u_esc * push_dist,
+                                        u_esc,
+                                        w_each,
+                                    );
+                                }
+                                if !parts[j].locked {
+                                    emit_push(
+                                        &mut out,
+                                        j,
+                                        c.point,
+                                        c.point - u_esc * push_dist,
+                                        -u_esc,
+                                        w_each,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    let valid_near: Vec<SolidContact> = if let Some(u_esc) = esc_dir {
+                        near_clear
+                            .into_iter()
+                            .filter(|c| c.normal.dot(u_esc) >= 0.1)
+                            .collect()
+                    } else {
+                        near_clear
+                    };
+                    if !valid_near.is_empty() {
+                        let picked = select_spread(&valid_near, MAX_PAIR_CONTACTS);
+                        let w_each = cfg.auto_clearance_weight
+                            * (PAIR_WEIGHT_SCALE / (picked.len().max(1) as f64));
+                        for c in picked {
+                            if !parts[i].locked {
+                                emit_push(
+                                    &mut out,
+                                    i,
+                                    c.point,
+                                    c.point + c.normal * c.depth,
+                                    c.normal,
+                                    w_each,
+                                );
+                            }
+                            if !parts[j].locked {
+                                let p_j = c.point + c.normal * c.depth;
+                                emit_push(&mut out, j, p_j, c.point, -c.normal, w_each);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1063,7 +1205,36 @@ pub fn optimize_assembly_with_grids_and_obstacles(
         )?;
         energy_evals += 1;
 
+        let obs_refresh_stride = if use_fixed_obstacles || use_auto_clearance {
+            12usize
+        } else {
+            usize::MAX
+        };
+
         for inner in 0..cfg.inner_steps {
+            if inner > 0 && inner % obs_refresh_stride == 0 {
+                // Active-set contact refresh: keep curved-shell half-space planes fresh so parts
+                // cannot slide or tilt around stale contact planes during long inner runs.
+                poses = best_round_poses.clone();
+                last_obstacles = build_obstacles(&poses);
+                for i in 0..k {
+                    for d in 0..6 {
+                        m1[i][d] *= 0.5;
+                    }
+                }
+                best_round_e = call_assembly_energy(
+                    &poses,
+                    &init_poses,
+                    &last_samples,
+                    &lam_sockets,
+                    &lam_creases,
+                    &lam_clearances,
+                    &last_obstacles,
+                    &last_covers,
+                    weights,
+                )?;
+                energy_evals += 1;
+            }
             let grads = call_assembly_energy_vjp(
                 &poses,
                 &init_poses,

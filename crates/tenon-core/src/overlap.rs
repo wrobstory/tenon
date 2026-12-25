@@ -30,6 +30,18 @@ impl WorldBox {
     }
 }
 
+/// One box-pair overlap (or near-contact within `margin`) between two `PlacedSolid`s.
+#[derive(Clone, Copy, Debug)]
+pub struct SolidContact {
+    /// Contact point in world space (strictly on `self` inside the overlap or closest face).
+    pub point: Vec3,
+    /// Unit separating normal pointing from `other` toward `self`.
+    /// Moving `self` along `+normal` separates this box pair.
+    pub normal: Vec3,
+    /// Penetration depth in LDU (`> 0` when overlapping, `<= 0` when separated within `margin`).
+    pub depth: f32,
+}
+
 /// The solid boxes of one placed part, in world space.
 #[derive(Clone)]
 pub struct PlacedSolid {
@@ -212,6 +224,180 @@ impl PlacedSolid {
             enough,
             &pair,
         )
+    }
+
+    /// Collect exact 15-axis OBB SAT box-pair contacts between `self` and `other` whose
+    /// penetration depth exceeds `-margin` (positive = overlapping, negative = gap < `margin`).
+    /// Uses the same midpoint-split spatial pruning as `overlap()`, visiting each box pair once.
+    pub fn contacts(&self, other: &Self, margin: f32) -> Vec<SolidContact> {
+        let m = margin.max(0.0);
+        if !self.may_touch(other, m) {
+            return Vec::new();
+        }
+        let m_vec = Vec3::splat(m);
+        let rel_r = self.rot.transpose() * other.rot;
+        let abs_r = Mat3::from_cols(
+            rel_r.x_axis.abs() + Vec3::splat(1e-5),
+            rel_r.y_axis.abs() + Vec3::splat(1e-5),
+            rel_r.z_axis.abs() + Vec3::splat(1e-5),
+        );
+        let lo = (other.min - m_vec).max(self.min - m_vec);
+        let hi = (other.max + m_vec).min(self.max + m_vec);
+
+        let mut scratch_a: Vec<u32> = Vec::with_capacity(self.boxes.len().min(64));
+        for (i, a) in self.boxes.iter().enumerate() {
+            if aabb_overlap(a.aabb_min - m_vec, a.aabb_max + m_vec, lo, hi) {
+                scratch_a.push(i as u32);
+            }
+        }
+        if scratch_a.is_empty() {
+            return Vec::new();
+        }
+        let mut scratch_b: Vec<u32> = Vec::with_capacity(other.boxes.len().min(64));
+        for (i, b) in other.boxes.iter().enumerate() {
+            if aabb_overlap(b.aabb_min - m_vec, b.aabb_max + m_vec, lo, hi) {
+                scratch_b.push(i as u32);
+            }
+        }
+        if scratch_b.is_empty() {
+            return Vec::new();
+        }
+
+        let to_local_a = self.rot.transpose();
+        let a_end = scratch_a.len();
+        let b_end = scratch_b.len();
+        let mut out = Vec::new();
+        collect_contacts_rec(
+            &self.boxes,
+            &other.boxes,
+            &mut scratch_a,
+            0..a_end,
+            &mut scratch_b,
+            0..b_end,
+            lo,
+            hi,
+            [true; 3],
+            m,
+            self.rot,
+            to_local_a,
+            other.rot,
+            rel_r,
+            abs_r,
+            &mut out,
+        );
+        out
+    }
+
+    /// Find a globally consistent unit escape direction `u` and minimum translation `s_clear`
+    /// such that translating `self` by `s_clear * u` clears `other` (`overlap <= 0.05 LDU`).
+    ///
+    /// Resolves thin-shell crossing where per-box SAT normals point out opposite sides of a
+    /// crossed wall by verifying candidate escape directions against exact global `overlap()`.
+    pub fn escape_vector(&self, other: &Self, contacts: &[SolidContact]) -> Option<(Vec3, f32)> {
+        let mut max_depth = 0.0f32;
+        let mut contact_center = Vec3::ZERO;
+        let mut weight_sum = 0.0f32;
+        let mut norm_sum = Vec3::ZERO;
+        let mut overlapping: Vec<SolidContact> = Vec::new();
+        for &c in contacts {
+            if c.depth > 0.0 {
+                max_depth = max_depth.max(c.depth);
+                contact_center += c.point * c.depth;
+                norm_sum += c.normal * c.depth;
+                weight_sum += c.depth;
+                overlapping.push(c);
+            }
+        }
+        if max_depth <= 0.0 || weight_sum <= 0.0 {
+            return None;
+        }
+        contact_center /= weight_sum;
+        overlapping.sort_by(|a, b| b.depth.total_cmp(&a.depth));
+
+        let mut cands: Vec<Vec3> = Vec::with_capacity(24);
+        fn push_dir(cands: &mut Vec<Vec3>, v: Vec3) {
+            let len = v.length();
+            if len < 1e-5 {
+                return;
+            }
+            let u = v / len;
+            if cands.iter().all(|c| c.dot(u) < 0.96) {
+                cands.push(u);
+            }
+        }
+
+        let self_center = 0.5 * (self.min + self.max);
+        let other_center = 0.5 * (other.min + other.max);
+
+        // Priority order: weighted SAT normal, centroid separation, local part axes, top SAT normals
+        push_dir(&mut cands, norm_sum);
+        push_dir(&mut cands, self_center - other_center);
+        push_dir(&mut cands, self_center - contact_center);
+        for c in overlapping.iter().take(16) {
+            push_dir(&mut cands, c.normal);
+            if cands.len() >= 10 {
+                break;
+            }
+        }
+        for axis in [
+            self.rot.x_axis,
+            self.rot.y_axis,
+            self.rot.z_axis,
+            other.rot.x_axis,
+            other.rot.y_axis,
+            other.rot.z_axis,
+        ] {
+            push_dir(&mut cands, axis);
+            push_dir(&mut cands, -axis);
+        }
+        push_dir(&mut cands, -(self_center - other_center));
+        push_dir(&mut cands, -norm_sum);
+
+        let clear_tol = 0.05f32;
+        let s_cap = (max_depth * 5.0 + 18.0).min(80.0);
+        let mut best_u = cands[0];
+        let mut best_s = s_cap;
+        let mut found_clear = false;
+
+        for &u in &cands {
+            // Early reject if `u` cannot clear `other` within current `best_s`
+            if self.overlap(u * best_s, other, clear_tol) > clear_tol {
+                continue;
+            }
+            // Binary search minimum clearing shift in [0, best_s] (~0.1 LDU precision in 8 steps)
+            let mut lo_s = 0.0f32;
+            let mut hi_s = best_s;
+            for _ in 0..8 {
+                let mid = 0.5 * (lo_s + hi_s);
+                if self.overlap(u * mid, other, clear_tol) <= clear_tol {
+                    hi_s = mid;
+                } else {
+                    lo_s = mid;
+                }
+            }
+            best_s = hi_s;
+            best_u = u;
+            found_clear = true;
+            if best_s <= max_depth * 1.02 {
+                // Essentially achieved the theoretical SAT lower bound
+                break;
+            }
+        }
+
+        if found_clear {
+            Some((best_u, best_s.max(max_depth)))
+        } else {
+            // Fallback for giant >80 LDU overlaps: pick direction reducing overlap most at `max_depth`
+            let mut best_rem = f32::INFINITY;
+            for &u in &cands {
+                let rem = self.overlap(u * max_depth, other, best_rem);
+                if rem < best_rem {
+                    best_rem = rem;
+                    best_u = u;
+                }
+            }
+            Some((best_u, max_depth))
+        }
     }
 }
 
@@ -613,6 +799,252 @@ fn obb_sat_fast(t: Vec3, ea: Vec3, eb: Vec3, r: Mat3, ar: Mat3) -> Option<f32> {
     Some(min_pen)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn collect_contacts_rec(
+    boxes_a: &[WorldBox],
+    boxes_b: &[WorldBox],
+    scratch_a: &mut Vec<u32>,
+    a_range: std::ops::Range<usize>,
+    scratch_b: &mut Vec<u32>,
+    b_range: std::ops::Range<usize>,
+    lo: Vec3,
+    hi: Vec3,
+    include_lo: [bool; 3],
+    margin: f32,
+    rot_a: Mat3,
+    to_local_a: Mat3,
+    rot_b: Mat3,
+    rel_r: Mat3,
+    abs_r: Mat3,
+    out: &mut Vec<SolidContact>,
+) {
+    let a_len = a_range.len();
+    let b_len = b_range.len();
+    if a_len == 0 || b_len == 0 {
+        return;
+    }
+    if a_len.min(b_len) > 4 {
+        let size = hi - lo;
+        let k = (0..3).max_by(|&i, &j| size[i].total_cmp(&size[j])).unwrap();
+        let mid = 0.5 * (lo[k] + hi[k]);
+        let mut lo_a = 0usize;
+        let mut hi_a = 0usize;
+        for idx in a_range.clone() {
+            let b = &boxes_a[scratch_a[idx] as usize];
+            if b.aabb_min[k] - margin <= mid {
+                lo_a += 1;
+            }
+            if b.aabb_max[k] + margin >= mid {
+                hi_a += 1;
+            }
+        }
+        let mut lo_b = 0usize;
+        let mut hi_b = 0usize;
+        for idx in b_range.clone() {
+            let b = &boxes_b[scratch_b[idx] as usize];
+            if b.aabb_min[k] - margin <= mid {
+                lo_b += 1;
+            }
+            if b.aabb_max[k] + margin >= mid {
+                hi_b += 1;
+            }
+        }
+        if lo_a * lo_b + hi_a * hi_b < a_len * b_len * 19 / 20 {
+            let saved_a = scratch_a.len();
+            let saved_b = scratch_b.len();
+            if lo_a > 0 && lo_b > 0 {
+                let a0 = scratch_a.len();
+                for idx in a_range.clone() {
+                    let id = scratch_a[idx];
+                    if boxes_a[id as usize].aabb_min[k] - margin <= mid {
+                        scratch_a.push(id);
+                    }
+                }
+                let a1 = scratch_a.len();
+                let b0 = scratch_b.len();
+                for idx in b_range.clone() {
+                    let id = scratch_b[idx];
+                    if boxes_b[id as usize].aabb_min[k] - margin <= mid {
+                        scratch_b.push(id);
+                    }
+                }
+                let b1 = scratch_b.len();
+                let mut child_hi = hi;
+                child_hi[k] = mid;
+                collect_contacts_rec(
+                    boxes_a, boxes_b, scratch_a, a0..a1, scratch_b, b0..b1, lo, child_hi,
+                    include_lo, margin, rot_a, to_local_a, rot_b, rel_r, abs_r, out,
+                );
+                scratch_a.truncate(saved_a);
+                scratch_b.truncate(saved_b);
+            }
+            if hi_a > 0 && hi_b > 0 {
+                let a0 = scratch_a.len();
+                for idx in a_range.clone() {
+                    let id = scratch_a[idx];
+                    if boxes_a[id as usize].aabb_max[k] + margin >= mid {
+                        scratch_a.push(id);
+                    }
+                }
+                let a1 = scratch_a.len();
+                let b0 = scratch_b.len();
+                for idx in b_range.clone() {
+                    let id = scratch_b[idx];
+                    if boxes_b[id as usize].aabb_max[k] + margin >= mid {
+                        scratch_b.push(id);
+                    }
+                }
+                let b1 = scratch_b.len();
+                let mut child_lo = lo;
+                child_lo[k] = mid;
+                let mut child_inc = include_lo;
+                child_inc[k] = false;
+                collect_contacts_rec(
+                    boxes_a, boxes_b, scratch_a, a0..a1, scratch_b, b0..b1, child_lo, hi,
+                    child_inc, margin, rot_a, to_local_a, rot_b, rel_r, abs_r, out,
+                );
+                scratch_a.truncate(saved_a);
+                scratch_b.truncate(saved_b);
+            }
+            return;
+        }
+    }
+
+    let m_vec = Vec3::splat(margin);
+    for ai in a_range {
+        let a = &boxes_a[scratch_a[ai] as usize];
+        for bi in b_range.clone() {
+            let b = &boxes_b[scratch_b[bi] as usize];
+            if !aabb_overlap(a.aabb_min - m_vec, a.aabb_max + m_vec, b.aabb_min, b.aabb_max) {
+                continue;
+            }
+            // Partition ownership by overlap-region midpoint so straddling pairs emit once
+            let ov_lo = (a.aabb_min - m_vec).max(b.aabb_min - m_vec);
+            let ov_hi = (a.aabb_max + m_vec).min(b.aabb_max + m_vec);
+            let ov_mid = 0.5 * (ov_lo + ov_hi);
+            let in_cell = (0..3).all(|k| {
+                let lo_ok = if include_lo[k] { ov_mid[k] >= lo[k] } else { ov_mid[k] > lo[k] };
+                lo_ok && ov_mid[k] <= hi[k]
+            });
+            if !in_cell {
+                continue;
+            }
+            let d = b.center - a.center;
+            let t = to_local_a * d;
+            if let Some((depth, normal)) =
+                obb_sat_contact(t, a.half, b.half, rot_a, rot_b, rel_r, abs_r, margin)
+            {
+                let target_pt = if depth > 0.0 {
+                    0.5 * (a.aabb_min.max(b.aabb_min) + a.aabb_max.min(b.aabb_max))
+                } else {
+                    b.center
+                };
+                let local_pt = (to_local_a * (target_pt - a.center)).clamp(-a.half, a.half);
+                let point = a.center + rot_a * local_pt;
+                out.push(SolidContact { point, normal, depth });
+            }
+        }
+    }
+}
+
+/// 15-axis Gottschalk OBB SAT returning `(penetration_depth, separating_normal_from_B_to_A)`
+/// when `depth > -margin`. `t = R_A^T * (c_B - c_A)`.
+#[allow(clippy::too_many_arguments)]
+fn obb_sat_contact(
+    t: Vec3,
+    ea: Vec3,
+    eb: Vec3,
+    rot_a: Mat3,
+    rot_b: Mat3,
+    r: Mat3,
+    ar: Mat3,
+    margin: f32,
+) -> Option<(f32, Vec3)> {
+    let mut min_pen = f32::INFINITY;
+    let mut best_normal = Vec3::Y;
+
+    // 3 axes of A
+    for i in 0..3 {
+        let ra = ea[i];
+        let rb = eb.x * ar.x_axis[i] + eb.y * ar.y_axis[i] + eb.z * ar.z_axis[i];
+        let signed = t[i];
+        let pen = ra + rb - signed.abs();
+        if pen <= -margin {
+            return None;
+        }
+        if pen < min_pen {
+            min_pen = pen;
+            let ax = rot_a.col(i);
+            best_normal = if signed > 0.0 { -ax } else { ax };
+        }
+    }
+
+    // 3 axes of B
+    for j in 0..3 {
+        let col = r.col(j);
+        let acol = ar.col(j);
+        let ra = ea.x * acol.x + ea.y * acol.y + ea.z * acol.z;
+        let rb = eb[j];
+        let signed = t.dot(col);
+        let pen = ra + rb - signed.abs();
+        if pen <= -margin {
+            return None;
+        }
+        if pen < min_pen {
+            min_pen = pen;
+            let ax = rot_b.col(j);
+            best_normal = if signed > 0.0 { -ax } else { ax };
+        }
+    }
+
+    // 9 cross-product axes A_i x B_j
+    let r_rows = [
+        [r.x_axis.x, r.y_axis.x, r.z_axis.x],
+        [r.x_axis.y, r.y_axis.y, r.z_axis.y],
+        [r.x_axis.z, r.y_axis.z, r.z_axis.z],
+    ];
+    let ar_rows = [
+        [ar.x_axis.x, ar.y_axis.x, ar.z_axis.x],
+        [ar.x_axis.y, ar.y_axis.y, ar.z_axis.y],
+        [ar.x_axis.z, ar.y_axis.z, ar.z_axis.z],
+    ];
+
+    for i in 0..3 {
+        let i1 = (i + 1) % 3;
+        let i2 = (i + 2) % 3;
+        for j in 0..3 {
+            let j1 = (j + 1) % 3;
+            let j2 = (j + 2) % 3;
+            let ra = ea[i1] * ar_rows[i2][j] + ea[i2] * ar_rows[i1][j];
+            let rb = eb[j1] * ar_rows[i][j2] + eb[j2] * ar_rows[i][j1];
+            let signed = t[i2] * r_rows[i1][j] - t[i1] * r_rows[i2][j];
+            let raw_pen = ra + rb - signed.abs();
+            let axis_len2 = r_rows[i1][j] * r_rows[i1][j] + r_rows[i2][j] * r_rows[i2][j];
+            if axis_len2 > 1e-6 {
+                let inv_len = axis_len2.sqrt().recip();
+                let pen = raw_pen * inv_len;
+                if pen <= -margin {
+                    return None;
+                }
+                if pen < min_pen {
+                    min_pen = pen;
+                    let ax = rot_a.col(i).cross(rot_b.col(j)) * inv_len;
+                    best_normal = if signed > 0.0 { -ax } else { ax };
+                }
+            } else if raw_pen <= 0.0 {
+                return None;
+            }
+        }
+    }
+
+    let n = best_normal.normalize_or_zero();
+    if n.length_squared() < 0.5 {
+        None
+    } else {
+        Some((min_pen, n))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -656,5 +1088,44 @@ mod tests {
                 b.aabb_max
             );
         }
+    }
+
+    #[test]
+    fn test_contacts_and_escape_vector_separate_crossed_thin_shells() {
+        // Two thin curved-like multi-box shells (each tiled by 40 thin boxes, 3 LDU thick)
+        // crossing each other at an angle so their edges poke past each other's midplanes.
+        let mut boxes = Vec::new();
+        for i in 0..40 {
+            let z0 = -80.0 + (i as f32) * 4.0;
+            let y0 = 0.004 * z0 * z0; // gentle curved arch
+            boxes.push(SolidBox::new(
+                Vec3::new(-40.0, y0, z0),
+                Vec3::new(40.0, y0 + 3.0, z0 + 4.0),
+            ));
+        }
+        let rot_a = Mat3::from_rotation_x(0.18);
+        let rot_b = Mat3::from_rotation_x(-0.22) * Mat3::from_rotation_z(0.12);
+        let solid_a = PlacedSolid::new(&boxes, rot_a, Vec3::new(0.0, 0.0, 0.0), DEFAULT_TOLERANCE_LDU).unwrap();
+        let solid_b = PlacedSolid::new(&boxes, rot_b, Vec3::new(4.0, 1.0, 18.0), DEFAULT_TOLERANCE_LDU).unwrap();
+
+        let exact_ov = solid_a.overlap(Vec3::ZERO, &solid_b, f32::INFINITY);
+        assert!(exact_ov > 1.5, "expected crossed thin shells to overlap > 1.5 LDU, got {exact_ov}");
+
+        let contacts = solid_a.contacts(&solid_b, 2.0);
+        let max_c_depth = contacts.iter().map(|c| c.depth).fold(0.0f32, f32::max);
+        assert!(
+            (max_c_depth - exact_ov).abs() < 0.05,
+            "contacts max depth {max_c_depth} should match exact overlap {exact_ov}"
+        );
+
+        let (u_esc, s_clear) = solid_a
+            .escape_vector(&solid_b, &contacts)
+            .expect("overlapping shells must produce an escape vector");
+        assert!((u_esc.length() - 1.0).abs() < 1e-4);
+        let after_ov = solid_a.overlap(u_esc * (s_clear + 0.1), &solid_b, f32::INFINITY);
+        assert!(
+            after_ov <= 0.1,
+            "translating along escape_vector ({u_esc}, {s_clear}) must clear overlap, got {after_ov}"
+        );
     }
 }

@@ -648,6 +648,160 @@ mod tests {
         let mut bad_rot = prob_obs;
         bad_rot.parts[0].rotation = [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         assert!(optimize_assembly(&atlas, &bad_rot).is_err());
+
+        // (E) Thin curved multi-box shell crossing regression (`auto_clearance_repro`):
+        // Two thin 3-LDU-walled curved panels crossing past each other's midplanes must
+        // separate cleanly under `auto_clearance: true` without cancelling out.
+        let mut shell_dat = String::from("0 Thin Curved Shell\n");
+        let n_seg = 12usize;
+        let thick = 3.0f32;
+        let half_w = 35.0f32;
+        let y_of = |z: f32| 0.0025 * z * z;
+        for i in 0..n_seg {
+            let z0 = -72.0 + (i as f32) * 12.0;
+            let z1 = z0 + 12.0;
+            let y0 = y_of(z0);
+            let y1 = y_of(z1);
+            // Top face, bottom face, left/right walls
+            shell_dat.push_str(&format!(
+                "4 16 -{half_w} {y0} {z0} {half_w} {y0} {z0} {half_w} {y1} {z1} -{half_w} {y1} {z1}\n"
+            ));
+            shell_dat.push_str(&format!(
+                "4 16 -{half_w} {} {z1} {half_w} {} {z1} {half_w} {} {z0} -{half_w} {} {z0}\n",
+                y1 + thick, y1 + thick, y0 + thick, y0 + thick
+            ));
+            shell_dat.push_str(&format!(
+                "4 16 -{half_w} {y0} {z0} -{half_w} {y1} {z1} -{half_w} {} {z1} -{half_w} {} {z0}\n",
+                y1 + thick, y0 + thick
+            ));
+            shell_dat.push_str(&format!(
+                "4 16 {half_w} {y1} {z1} {half_w} {y0} {z0} {half_w} {} {z0} {half_w} {} {z1}\n",
+                y0 + thick, y1 + thick
+            ));
+            if i == 0 {
+                shell_dat.push_str(&format!(
+                    "4 16 -{half_w} {y0} {z0} -{half_w} {} {z0} {half_w} {} {z0} {half_w} {y0} {z0}\n",
+                    y0 + thick, y0 + thick
+                ));
+            }
+            if i + 1 == n_seg {
+                shell_dat.push_str(&format!(
+                    "4 16 {half_w} {y1} {z1} {half_w} {} {z1} -{half_w} {} {z1} -{half_w} {y1} {z1}\n",
+                    y1 + thick, y1 + thick
+                ));
+            }
+        }
+        fs::write(dir.join("parts/9101.dat"), shell_dat).unwrap();
+        let atlas2_path = dir.join("test_shell.atlas");
+        build_atlas(
+            &LDrawLibrary::open(&[&dir]).unwrap(),
+            None,
+            &atlas2_path,
+            &BuildConfig::default(),
+        )
+        .unwrap();
+        let atlas2 = Atlas::open(&atlas2_path).unwrap();
+        let p_shell = atlas2.part_index("9101").unwrap();
+        assert!(
+            atlas2.part_boxes(p_shell).len() > 24,
+            "expected curved shell to have >24 solid boxes, got {}",
+            atlas2.part_boxes(p_shell).len()
+        );
+
+        let mut s_pts = Vec::new();
+        let mut s_nrms = Vec::new();
+        for ix in -8..=8 {
+            for iz in -14..=14 {
+                let z = iz as f32 * 5.0;
+                s_pts.push([ix as f32 * 5.0, y_of(z), z]);
+                s_nrms.push([0.0, -1.0, 0.0]);
+            }
+        }
+        let shell_surf = TargetSurfaceSpec {
+            points: s_pts,
+            normals: s_nrms,
+            cell: 4.0,
+            pad: 32.0,
+        };
+        let rx_pos = glam::Mat3::from_rotation_x(0.16);
+        let rx_neg = glam::Mat3::from_rotation_x(-0.16);
+        let to_rm = |m: glam::Mat3| {
+            [
+                [m.x_axis.x, m.y_axis.x, m.z_axis.x],
+                [m.x_axis.y, m.y_axis.y, m.z_axis.y],
+                [m.x_axis.z, m.y_axis.z, m.z_axis.z],
+            ]
+        };
+        let prob_shell = AssemblyOptProblem {
+            surfaces: vec![shell_surf],
+            parts: vec![
+                AssemblyPartSpec {
+                    part_id: "9101".into(),
+                    surface_index: 0,
+                    rotation: to_rm(rx_pos),
+                    translation: [0.0, 0.0, -10.0],
+                    locked: false,
+                    surface_weight: 0.4,
+                },
+                AssemblyPartSpec {
+                    part_id: "9101".into(),
+                    surface_index: 0,
+                    rotation: to_rm(rx_neg),
+                    translation: [0.0, 1.0, 10.0],
+                    locked: false,
+                    surface_weight: 0.4,
+                },
+            ],
+            sockets: Vec::new(),
+            creases: Vec::new(),
+            clearances: Vec::new(),
+            obstacles: Vec::new(),
+            config: AssemblyOptConfig {
+                outer_iters: 8,
+                inner_steps: 35,
+                auto_clearance: true,
+                auto_clearance_weight: 40.0,
+                obstacle_margin: 0.5,
+                ..Default::default()
+            },
+        };
+        let solid_before_0 = tenon_core::overlap::PlacedSolid::new(
+            atlas2.part_boxes(p_shell),
+            rx_pos,
+            glam::Vec3::new(0.0, 0.0, -10.0),
+            tenon_core::overlap::DEFAULT_TOLERANCE_LDU,
+        )
+        .unwrap();
+        let solid_before_1 = tenon_core::overlap::PlacedSolid::new(
+            atlas2.part_boxes(p_shell),
+            rx_neg,
+            glam::Vec3::new(0.0, 1.0, 10.0),
+            tenon_core::overlap::DEFAULT_TOLERANCE_LDU,
+        )
+        .unwrap();
+        let ov_before = solid_before_0.overlap(glam::Vec3::ZERO, &solid_before_1, f32::INFINITY);
+        assert!(ov_before > 1.5, "expected crossed thin shells to overlap > 1.5 LDU, got {ov_before}");
+
+        let rep_shell = optimize_assembly(&atlas2, &prob_shell).unwrap();
+        let solid_after_0 = tenon_core::overlap::PlacedSolid::new(
+            atlas2.part_boxes(p_shell),
+            tenon_core::row_major_to_mat3(rep_shell.parts[0].rotation),
+            glam::Vec3::from_array(rep_shell.parts[0].translation),
+            tenon_core::overlap::DEFAULT_TOLERANCE_LDU,
+        )
+        .unwrap();
+        let solid_after_1 = tenon_core::overlap::PlacedSolid::new(
+            atlas2.part_boxes(p_shell),
+            tenon_core::row_major_to_mat3(rep_shell.parts[1].rotation),
+            glam::Vec3::from_array(rep_shell.parts[1].translation),
+            tenon_core::overlap::DEFAULT_TOLERANCE_LDU,
+        )
+        .unwrap();
+        let ov_after = solid_after_0.overlap(glam::Vec3::ZERO, &solid_after_1, f32::INFINITY);
+        assert!(
+            ov_after < 0.25,
+            "auto_clearance should separate crossed thin curved shells (before={ov_before:.2} -> after={ov_after:.2} LDU)"
+        );
         assert!(serde_json::from_str::<AssemblyOptConfig>(r#"{"cover_wieght": 1.0}"#).is_err());
 
         let _ = fs::remove_dir_all(&dir);
