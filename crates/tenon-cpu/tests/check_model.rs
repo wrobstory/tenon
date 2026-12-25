@@ -375,3 +375,38 @@ fn test_score_poses() {
     assert!(t.covered[1] < 0.6 * t.covered[0] && t.covered[1] > 0.05, "{:?}", t.covered);
     assert!(t.tilt[0] < 1.0 && (t.tilt[1] - 30.0).abs() < 1.0, "{:?}", t.tilt);
 }
+
+#[test]
+fn test_turned_axles() {
+    let dir = std::env::temp_dir().join(format!("tenon-axles-{}", std::process::id()));
+    fs::create_dir_all(dir.join("parts")).unwrap();
+    fs::create_dir_all(dir.join("p")).unwrap();
+    let write = |name: &str, text: String| fs::write(dir.join(name), text).unwrap();
+    for name in ["axle", "axlehole"] {
+        write(&format!("p/{name}.dat"), format!("0 Cross\n{}", frame(2.0, 0.0, 0.0)));
+    }
+    let ends = |ro, ri| frame(ro, ri, 0.0) + &frame(ro, ri, 40.0);
+    let tube = format!("{}{}{}", walls(12.0), walls(8.0), ends(12.0, 8.0));
+    let axle = "1 16 0 0 0 1 0 0 0 40 0 0 0 1 axle.dat";
+    write("parts/9000.dat", format!("0 Axle\n{}{}{axle}\n", walls(4.0), ends(4.0, 0.0)));
+    write("parts/9001.dat", format!("0 Hole\n{tube}{axle}\n").replace("axle.dat", "axlehole.dat"));
+    // Two holes in line, one of them turned by 45 degrees
+    let two = "1 16 0 0 0 1 0 0 0 20 0 0 0 1 axlehole.dat\n\
+               1 16 0 20 0 .7071 0 -.7071 0 20 0 .7071 0 .7071 axlehole.dat\n";
+    write("parts/9002.dat", format!("0 Two holes\n{tube}{two}"));
+    let path = dir.join("test.atlas");
+    build_atlas(&LDrawLibrary::open(&[&dir]).unwrap(), None, &path, &BuildConfig::default()).unwrap();
+    let atlas = Atlas::open(&path).unwrap();
+
+    let check = |hole: &str, degrees: f32| {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let axle = PlacedPart { rot: [[cos, 0.0, sin], [0.0, 1.0, 0.0], [-sin, 0.0, cos]], ..at("9000", 0.0) };
+        let r = check_model(&atlas, &[at(hole, 0.0), axle], 0.35);
+        assert_eq!(r.joints, [(0, 1)]);
+        r.turned_axles.iter().map(|t| (t.axle, t.hole, t.degrees.round())).collect::<Vec<_>>()
+    };
+    assert_eq!((check("9001", 0.0), check("9001", 90.0), check("9001", -5.0)), (vec![], vec![], vec![]));
+    assert_eq!((check("9001", 30.0), check("9001", 110.0)), (vec![(1, 0, 30.0)], vec![(1, 0, 20.0)]));
+    // Whichever way the axle is turned, it fits one of the two holes at most
+    assert_eq!((check("9002", 0.0), check("9002", 45.0)), (vec![(1, 0, 45.0)], vec![(1, 0, 45.0)]));
+}

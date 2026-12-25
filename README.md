@@ -24,7 +24,7 @@ Tenon replaces minutes-long brute-force Python/SciPy part-search and collision s
 ```mermaid
 flowchart LR
     LD["LDraw .dat/.ldr/.mpd + Rebrickable CSV"] --> LDraw["tenon-ldraw (cached parser & clean-room connectors)"]
-    LDraw --> Atlas["tenon-atlas (atomic parts.atlas v3 mmap)"]
+    LDraw --> Atlas["tenon-atlas (atomic parts.atlas v4 mmap)"]
     Atlas --> Core["tenon-core (SurfaceGrid EDT, coset dedup, ComputeBackend)"]
     Core --> Metal["tenon-metal (Apple Silicon 32-lane lockstep MSL)"]
     Core --> Cpu["tenon-cpu (Rayon, 2D outline IoU, SAT check)"]
@@ -156,7 +156,7 @@ with Engine("parts.atlas", backend="auto", threads=4) as eng:
 
 - **[`AGENTS.md`](AGENTS.md)** — Authoritative guide for AI coding/design agents using Tenon (golden rules, coordinate conventions, MCP recipes, and contributor workflow).
 - **[`CLAUDE.md`](CLAUDE.md)** — Claude Code / Claude Desktop MCP setup and fast LEGO design loop.
-- **[`docs/architecture.md`](docs/architecture.md)** — Binary `parts.atlas` v3 format, Voronoi EDT, Metal 32-lane lockstep kernels, clean-room connectors, and implementing custom backends (Vulkan/`wgpu`/CUDA).
+- **[`docs/architecture.md`](docs/architecture.md)** — Binary `parts.atlas` v4 format, Voronoi EDT, Metal 32-lane lockstep kernels, clean-room connectors, and implementing custom backends (Vulkan/`wgpu`/CUDA).
 - **[`docs/laminate.md`](docs/laminate.md)** — Laminate `.lam`/`.lay` kernels, `@grad` differentiable multi-part assembly optimizer, and `lam check -all -grad -backend all` verification.
 - **[`docs/mcp-and-python.md`](docs/mcp-and-python.md)** — Complete MCP JSON-RPC 2.0 tool schemas, Python NumPy wrapper API, and C-ABI v2 (`libtenon`) reference.
 

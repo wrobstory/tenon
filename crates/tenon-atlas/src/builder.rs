@@ -1,4 +1,4 @@
-//! Offline parallel builder for `parts.atlas` v3 (atomic temp-file publish, compact 16B skins,
+//! Offline parallel builder for `parts.atlas` v4 (atomic temp-file publish, compact 16B skins,
 //! solid boxes, scale-aware normal-checked symmetry, and fixed Fourier descriptors).
 
 use crate::{
@@ -431,6 +431,7 @@ fn bake_part(
             kind: c.kind as u32,
             axis: c.axis.to_array(),
             half_len: c.half_len,
+            arm: c.arm.to_array(),
         })
         .collect();
 

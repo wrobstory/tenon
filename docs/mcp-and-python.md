@@ -141,6 +141,7 @@ with Engine("parts.atlas", backend="auto", threads=4) as eng:
     loose = report["groups"][1:]  # parts not joined to the largest group
     report["collisions"]     # idx_a, idx_b (line order in the file), min_overlap_ldu
     report["joints"]         # [a, b] pairs held by a stud, pin, axle, bar, tow ball or click hinge
+    report["turned_axles"]   # axles that cannot be in their axle hole as they are turned: axle, hole, degrees
     report["open_sockets"]   # connectors nothing is attached to: kind, pos, axis, half_len
     report["missing_parts"]  # not in the atlas, or without a solid (cloth), so not checked
 

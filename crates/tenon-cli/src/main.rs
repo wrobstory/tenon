@@ -387,6 +387,9 @@ fn main() -> Result<()> {
                 if !report.missing_parts.is_empty() {
                     println!("  NOT CHECKED (not in atlas, or no solid shape): {}", report.missing_parts.join(", "));
                 }
+                for t in report.turned_axles.iter().take(20) {
+                    println!("  TURNED AXLE: #{} in the axle hole of #{}, {:.0} degrees off", t.axle, t.hole, t.degrees);
+                }
                 for c in report.collisions.iter().take(20) {
                     println!(
                         "  OVERLAP {:.2} LDU: #{} {} <-> #{} {}",

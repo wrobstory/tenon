@@ -1,4 +1,4 @@
-//! Zero-copy memory-mapped binary part atlas (`parts.atlas` v3).
+//! Zero-copy memory-mapped binary part atlas (`parts.atlas` v4).
 //!
 //! Compiles an LDraw library (+ optional Rebrickable color availability) once into a single
 //! 64-byte-aligned binary file published atomically via temp-file rename (safe against live
@@ -22,7 +22,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const ATLAS_MAGIC: [u8; 4] = *b"TNAT";
-pub const ATLAS_VERSION: u32 = 3;
+pub const ATLAS_VERSION: u32 = 4;
 pub const COARSE_POINTS_PER_PART: usize = 64;
 /// 256 is too few: on large parts the score is then off by up to 25%, and because the search keeps the
 /// best of thousands, lucky samples rise to the top.
@@ -273,7 +273,7 @@ pub struct OutlineView {
 
 const _: () = assert!(std::mem::size_of::<OutlineView>() == 664);
 
-/// Pre-baked clean-room connector record (32 bytes).
+/// Pre-baked clean-room connector record (44 bytes).
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 pub struct ConnectorRecord {
@@ -282,9 +282,11 @@ pub struct ConnectorRecord {
     pub axis: [f32; 3],
     /// Half the length of a pin, axle or hole around `pos`; 0 for studs and anti-studs.
     pub half_len: f32,
+    /// One arm of the cross of an axle or axle hole, else zero.
+    pub arm: [f32; 3],
 }
 
-const _: () = assert!(std::mem::size_of::<ConnectorRecord>() == 32);
+const _: () = assert!(std::mem::size_of::<ConnectorRecord>() == 44);
 
 /// Axis-aligned box inside a part's plastic, in part coordinates, rounded inwards (12 bytes).
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]

@@ -23,6 +23,16 @@ pub struct CollisionPair {
     pub min_overlap_ldu: f32,
 }
 
+/// An axle in an axle hole whose crosses do not line up.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnedAxle {
+    /// Index of the part with the axle, then of the one with the hole.
+    pub axle: usize,
+    pub hole: usize,
+    /// How far one has to turn to fit the other, up to 45.
+    pub degrees: f32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorldConnector {
     pub part_index: usize,
@@ -53,6 +63,10 @@ pub struct ModelCheckReport {
     /// their rims and gears that only mesh.
     #[serde(default)]
     pub joints: Vec<(usize, usize)>,
+    /// Axles that cannot be in their axle hole the way they are turned. They count as `joints`, and the
+    /// overlap is only about 1 LDU, so this is where to look for them.
+    #[serde(default)]
+    pub turned_axles: Vec<TurnedAxle>,
     /// The parts that are in the atlas, in groups connected by `joints`, largest first. One group
     /// means that everything holds together.
     #[serde(default)]
@@ -120,12 +134,16 @@ pub fn overlap_depths(
     OverlapReport { depths, missing_parts }
 }
 
+/// An axle can turn a few degrees in its hole, and models are not drawn to the last degree.
+const MAX_AXLE_TURN: f32 = 10.0;
+
 struct InternalConnector {
     part_index: usize,
     kind: ConnectorKind,
     pos: Vec3,
     axis: Vec3,
     half_len: f32,
+    arm: Vec3,
     mated: bool,
 }
 
@@ -179,6 +197,7 @@ pub fn check_model(atlas: &Atlas, model: &[PlacedPart], tolerance_ldu: f32) -> M
                 pos: wpos,
                 axis: waxis,
                 half_len: c.half_len,
+                arm: rot * Vec3::from_array(c.arm),
                 mated: false,
             });
         }
@@ -303,7 +322,15 @@ pub fn check_model(atlas: &Atlas, model: &[PlacedPart], tolerance_ldu: f32) -> M
             partners.iter().copied().filter(move |&j| fit(&conns[i], &conns[j])).map(move |j| (i, j))
         })
         .collect();
+    let mut turned_axles = Vec::new();
     for (i, j) in fits {
+        if (conns[i].kind, conns[j].kind) == (Axle, AxleHole) {
+            let degrees = cross_angle(conns[i].arm, conns[j].arm);
+            if degrees > MAX_AXLE_TURN {
+                let (axle, hole) = (conns[i].part_index, conns[j].part_index);
+                turned_axles.push(TurnedAxle { axle, hole, degrees });
+            }
+        }
         conns[i].mated = true;
         conns[j].mated = true;
         joints.push((conns[i].part_index, conns[j].part_index));
@@ -368,6 +395,7 @@ pub fn check_model(atlas: &Atlas, model: &[PlacedPart], tolerance_ldu: f32) -> M
         collisions,
         open_sockets,
         joints,
+        turned_axles,
         groups,
     }
 }
@@ -434,6 +462,12 @@ fn shaft_in_hole(shaft: &InternalConnector, hole: &InternalConnector) -> bool {
     let shared =
         (half_len + hole_half_len - along.abs()).min(2.0 * half_len).min(2.0 * hole_half_len);
     shared >= deep && (d - along * shaft.axis).length_squared() <= 1.5 * 1.5
+}
+
+/// Angle between two crosses on the same axis, in degrees, 0 to 45.
+fn cross_angle(a: Vec3, b: Vec3) -> f32 {
+    let angle = a.dot(b).abs().min(1.0).acos().to_degrees();
+    angle.min(90.0 - angle)
 }
 
 /// The center of the ball is on the axis of the socket, turned any way.

@@ -75,6 +75,8 @@ pub struct Connector {
     pub axis: Vec3,
     pub kind: ConnectorKind,
     pub half_len: f32,
+    /// Axles and axle holes: where one arm of the cross points. Zero for all others.
+    pub arm: Vec3,
 }
 
 /// Resolved geometry and connectors for a single LDraw part.
@@ -784,6 +786,7 @@ fn observe_primitive(
                 axis,
                 kind: ConnectorKind::Stud,
                 half_len: 0.0,
+                arm: Vec3::ZERO,
             });
         }
         return;
@@ -795,6 +798,7 @@ fn observe_primitive(
             axis: rot.x_axis.normalize_or_zero(),
             kind: ConnectorKind::Hinge,
             half_len: 0.0,
+            arm: Vec3::ZERO,
         });
         return;
     }
@@ -802,7 +806,7 @@ fn observe_primitive(
     let near = |v: Vec3, r: f32| (v.length() - r).abs() < 0.15;
     let has_radius = |r: f32| near(rot.x_axis, r) && near(rot.z_axis, r);
     if base == "8-8sphe.dat" && !inward && has_radius(8.0) && near(rot.y_axis, 8.0) {
-        out_conns.push(Connector { pos, axis: Vec3::Y, kind: ConnectorKind::Ball, half_len: 0.0 });
+        out_conns.push(Connector { pos, axis: Vec3::Y, kind: ConnectorKind::Ball, half_len: 0.0, arm: Vec3::ZERO });
         return;
     }
 
@@ -815,6 +819,10 @@ fn observe_primitive(
                 axis: half.normalize(),
                 kind,
                 half_len: half.length(),
+                arm: match kind {
+                    ConnectorKind::Axle | ConnectorKind::AxleHole => rot.x_axis.normalize_or_zero(),
+                    _ => Vec3::ZERO,
+                },
             });
         }
     };
@@ -925,6 +933,7 @@ fn infer_antistud_receptors(
                             axis: Vec3::Y,
                             kind: ConnectorKind::AntiStud,
                             half_len: 0.0,
+                            arm: Vec3::ZERO,
                         });
                     }
                 }
@@ -950,6 +959,7 @@ fn infer_antistud_receptors(
                         axis: Vec3::Y,
                         kind: ConnectorKind::AntiStud,
                         half_len: 0.0,
+                        arm: Vec3::ZERO,
                     });
                 }
             }
@@ -974,10 +984,18 @@ fn infer_antistud_receptors(
                     axis: Vec3::Y,
                     kind: ConnectorKind::AntiStud,
                     half_len: 0.0,
+                    arm: Vec3::ZERO,
                 });
             }
         }
     }
+}
+
+/// Do the arms of two crosses on one axis line up? True without arms. Some axle holes (4158) are turned
+/// by 45 degrees halfway.
+fn same_cross(a: Vec3, b: Vec3) -> bool {
+    let cos = a.dot(b).abs();
+    !(0.1..=0.99).contains(&cos)
 }
 
 /// Drops repeated points and joins segments of one kind on the same line, over gaps of up to 4 LDU
@@ -1005,6 +1023,7 @@ fn dedup_connectors(conns: &mut Vec<Connector>) {
             k.kind == c.kind
                 && k.half_len > 0.0
                 && k.axis.dot(c.axis).abs() > 0.999
+                && same_cross(k.arm, c.arm)
                 && (d - along * c.axis).length() < 0.5
                 && along.abs() <= k.half_len + c.half_len + 4.1
         }) {

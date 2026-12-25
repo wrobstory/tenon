@@ -14,7 +14,7 @@ Tenon separates **offline catalog baking** (run once per LDraw library update) f
 
 ---
 
-## 2. Binary `parts.atlas` v3 Layout
+## 2. Binary `parts.atlas` v4 Layout
 
 All sections are 64-byte aligned for direct zero-copy `mmap` slicing (`bytemuck::Pod`) and Apple Metal unified-memory buffer sharing:
 
@@ -26,7 +26,7 @@ All sections are 64-byte aligned for direct zero-copy `mmap` slicing (`bytemuck:
 | `coarse` | `SkinPoint` | **16 B** | 64 stratified skin points/part: `pos: [f32; 3]` + octahedral 2×16-bit `normal_oct: u32` |
 | `fine` | `SkinPoint` | **16 B** | 1024 stratified skin points/part |
 | `outlines` | `OutlineView` | 640 B | 3 orthographic views/part: `64×64` bitmask, centroid, PCA aspect ratio, 32 DC-normalized radial Fourier bins |
-| `connectors` | `ConnectorRecord` | 32 B | Local `pos`, unit `axis`, `kind` (`Stud`, `AntiStud`, `PinHole`, `AxleHole`, `Axle`, `Pin`, `Bar`, `BarHole` (clips as well), `Ball`, `BallSocket`, `Hinge` (half of a click hinge)), `half_len`: pins, axles and holes are segments around `pos`, studs and anti-studs points |
+| `connectors` | `ConnectorRecord` | 44 B | Local `pos`, unit `axis`, `kind` (`Stud`, `AntiStud`, `PinHole`, `AxleHole`, `Axle`, `Pin`, `Bar`, `BarHole` (clips as well), `Ball`, `BallSocket`, `Hinge` (half of a click hinge)), `half_len`: pins, axles and holes are segments around `pos`, studs and anti-studs points; `arm`: one arm of an axle's or axle hole's cross |
 | `boxes` | `SolidBox` | 12 B | Boxes inside the part's plastic, studs included, holes and hollows left empty (`solid.rs`), largest first, in 1/32 LDU |
 | `color_ovf` | `u16` | 2 B | Overflow color IDs `>= 256` |
 
