@@ -1264,6 +1264,19 @@ fn parse_tooth_count(desc_lc: &str) -> Option<u32> {
     (4..=160).contains(&n).then_some(n)
 }
 
+/// Is there a surface of the part (studs aside) above the point `p`?
+fn covered_from_above(p: Vec3, tris: &[Triangle]) -> bool {
+    // Off the middle, where the edges of a symmetric part meet
+    let (x, z) = (p.x + 0.13, p.z + 0.07);
+    tris.iter().filter(|t| !t.is_stud).any(|t| {
+        let edge = |a: Vec3, b: Vec3| (b.x - a.x) * (z - a.z) - (b.z - a.z) * (x - a.x);
+        let (e0, e1, e2) = (edge(t.v1, t.v2), edge(t.v2, t.v0), edge(t.v0, t.v1));
+        let area = e0 + e1 + e2;
+        let inside = (e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0) || (e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0);
+        inside && area.abs() > 1e-3 && (e0 * t.v0.y + e1 * t.v1.y + e2 * t.v2.y) / area < p.y - 1.0
+    })
+}
+
 /// Derive physical underside AntiStud receptors on the 20-LDU stud lattice from tube primitives
 /// (`stud4`/`stud4a` -> 4 surrounding ±10 LDU corners; `stud3` -> 2 adjacent ±10 LDU sites along
 /// the 1xN brick axis) at the open end of the tube, which need not be the lowest point of the part,
@@ -1289,6 +1302,7 @@ fn infer_antistud_receptors(
     }
     let bottom_y = bmax.y;
     let margin = 1.5f32;
+    let first = conns.len();
 
     for &(tpos, taxis, is_post) in tubes {
         // Only infer standard vertical underside clutch sites (axis roughly +Y/-Y)
@@ -1322,14 +1336,24 @@ fn infer_antistud_receptors(
                 }
             }
         } else {
-            // 1-wide solid post (`stud3`): sits between two adjacent studs along the longer horizontal axis
+            // 1-wide solid post (`stud3`): sits between two adjacent studs along the longer horizontal
+            // axis, or in one leg of a corner part along the other
             let ext_x = bmax.x - bmin.x;
             let ext_z = bmax.z - bmin.z;
-            let offsets: [(f32, f32); 2] = if ext_x >= ext_z {
-                [(-10.0, 0.0), (10.0, 0.0)]
-            } else {
-                [(0.0, -10.0), (0.0, 10.0)]
+            let along_x = [(-10.0f32, 0.0f32), (10.0, 0.0)];
+            let along_z = [(0.0f32, -10.0f32), (0.0, 10.0)];
+            let fits = |sites: &[(f32, f32); 2]| {
+                sites.iter().all(|&(dx, dz)| {
+                    let p = Vec3::new(tpos.x + dx, y, tpos.z + dz);
+                    p.x > bmin.x + margin
+                        && p.x < bmax.x - margin
+                        && p.z > bmin.z + margin
+                        && p.z < bmax.z - margin
+                        && covered_from_above(p, tris)
+                })
             };
+            let (long, short) = if ext_x >= ext_z { (along_x, along_z) } else { (along_z, along_x) };
+            let offsets = if !fits(&long) && fits(&short) { short } else { long };
             for (dx, dz) in offsets {
                 let p = Vec3::new(tpos.x + dx, y, tpos.z + dz);
                 if p.x >= bmin.x + margin
@@ -1348,6 +1372,23 @@ fn infer_antistud_receptors(
             }
         }
     }
+
+    // A corner part (2420, 27925) has a tube in the middle but no plastic over all four sites. Under an
+    // open stud (35480) there is a hole all the way up.
+    let studs: Vec<Vec3> = conns
+        .iter()
+        .filter(|c| c.kind == ConnectorKind::Stud && c.axis.y < -0.95)
+        .map(|c| c.pos)
+        .collect();
+    let under_stud = |p: Vec3| studs.iter().any(|s| s.y < p.y && s.xz().distance_squared(p.xz()) < 1.0);
+    let mut i = 0;
+    conns.retain(|c| {
+        i += 1;
+        i <= first
+            || c.kind != ConnectorKind::AntiStud
+            || under_stud(c.pos)
+            || covered_from_above(c.pos, tris)
+    });
 
     // 1x1 bricks/plates have no tube between two sites: if footprint is ~20x20 and height >= 8 LDU
     // with a top stud at (sx, 0, sz), infer a single underside AntiStud at (sx, bottom_y, sz).
@@ -1740,19 +1781,30 @@ mod tests {
 
     #[test]
     fn test_antistuds_at_open_end_of_tube() {
-        // Tubes in a part of 60 x 40 LDU whose lowest point is at `bottom`
-        let antistuds = |bottom: f32, tubes: &[(&str, f32, f32)]| {
-            let (lo, hi) = (Vec3::new(-30.0, 0.0, -20.0), Vec3::new(30.0, bottom, 20.0));
-            let solid = Triangle { v0: lo, v1: hi, v2: lo, color: 16, is_stud: false };
+        // Tubes in a part of 60 x 40 LDU whose lowest point is at `bottom`, with a flat top over z > `back`
+        // and over all of the left half
+        let tri = |a: [f32; 3], b: [f32; 3], c: [f32; 3]| {
+            Triangle { v0: a.into(), v1: b.into(), v2: c.into(), color: 16, is_stud: false }
+        };
+        let antistuds_under = |back: f32, bottom: f32, tubes: &[(&str, f32, f32)]| {
+            let top = |x0: f32, x1: f32, z0: f32| {
+                [
+                    tri([x0, 0.0, z0], [x1, 0.0, z0], [x1, 0.0, 20.0]),
+                    tri([x0, 0.0, z0], [x1, 0.0, 20.0], [x0, 0.0, 20.0]),
+                ]
+            };
+            let (lo, hi) = ([-30.0, 0.0, -20.0], [30.0, bottom, 20.0]);
+            let solid = [&top(-30.0, 0.0, -20.0)[..], &top(0.0, 30.0, back), &[tri(lo, hi, lo)]].concat();
             let (mut conns, mut found, mut teeth) = (Vec::new(), Vec::new(), Vec::new());
             for &(base, y, scale) in tubes {
                 let rot = Mat3::from_diagonal(Vec3::new(1.0, scale, 1.0));
                 observe_primitive(base, "", rot, Vec3::Y * y, false, &mut conns, &mut found, &mut teeth);
             }
-            infer_antistud_receptors(&[solid], &found, &mut conns);
+            infer_antistud_receptors(&solid, &found, &mut conns);
             dedup_connectors(&mut conns);
             conns.iter().map(|c| c.pos.to_array()).collect::<Vec<_>>()
         };
+        let antistuds = |bottom, tubes: &[_]| antistuds_under(-20.0, bottom, tubes);
         let four = |y: f32| [[-10.0, y, -10.0], [-10.0, y, 10.0], [10.0, y, -10.0], [10.0, y, 10.0]];
 
         assert_eq!(antistuds(24.0, &[("stud4.dat", 4.0, -5.0)]), four(24.0), "brick");
@@ -1763,5 +1815,20 @@ mod tests {
         assert_eq!(antistuds(24.0, &pieces), four(24.0), "tube in two pieces");
         let post = [[-10.0, 8.0, 0.0], [10.0, 8.0, 0.0]];
         assert_eq!(antistuds(99.0, &[("stud3a.dat", 4.0, -1.0)]), post, "post");
+        let mut three = four(8.0).to_vec();
+        three.remove(2);
+        assert_eq!(antistuds_under(0.0, 8.0, &[("stud4.dat", 4.0, -1.0)]), three, "corner plate");
+        let leg = {
+            let part = [
+                tri([-20.0, 0.0, -20.0], [0.0, 0.0, -20.0], [0.0, 0.0, 20.0]),
+                tri([-20.0, 0.0, -20.0], [0.0, 0.0, 20.0], [-20.0, 0.0, 20.0]),
+                tri([0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [20.0, 8.0, 20.0]),
+                tri([0.0, 0.0, 0.0], [20.0, 8.0, 20.0], [0.0, 0.0, 20.0]),
+            ];
+            let mut conns = Vec::new();
+            infer_antistud_receptors(&part, &[(Vec3::new(-10.0, 8.0, 0.0), Vec3::Y, true)], &mut conns);
+            conns.iter().map(|c| c.pos.to_array()).collect::<Vec<_>>()
+        };
+        assert_eq!(leg, [[-10.0, 8.0, -10.0], [-10.0, 8.0, 10.0]], "post in the other leg");
     }
 }
