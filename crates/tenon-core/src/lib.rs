@@ -17,6 +17,7 @@ use regex::Regex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
+use std::sync::{Arc, RwLock};
 
 /// Maximum voxels allowed in a single `SurfaceGrid` (64M voxels = 256 MB index buffer).
 pub const MAX_SURFACE_VOXELS: usize = 64_000_000;
@@ -839,6 +840,68 @@ impl Default for PoseQuery {
     }
 }
 
+impl PoseQuery {
+    pub fn validate(&self) -> Result<()> {
+        if !self.reach.is_finite() || self.reach <= 0.0 {
+            bail!("reach must be a positive finite value (got {})", self.reach);
+        }
+        if !self.cover.is_finite() || self.cover <= 0.0 {
+            bail!("cover must be a positive finite value (got {})", self.cover);
+        }
+        if !self.tol.is_finite() || self.tol <= 0.0 || !self.off.is_finite() || self.off <= 0.0 {
+            bail!("tol and off must be positive finite values");
+        }
+        if !self.out_penalty.is_finite() {
+            bail!("out_penalty must be finite");
+        }
+        for p in &self.poses {
+            if !p.pos.iter().chain(p.rot.iter().flatten()).all(|v| v.is_finite()) {
+                bail!("pose for {} has non-finite transform values", p.part_id);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Thread-safe cache of per-part skin `SurfaceGrid`s shared across repeated `score_poses` calls.
+#[derive(Default)]
+pub struct PartSkinCache {
+    map: RwLock<FxHashMap<(u64, usize, u32), Arc<SurfaceGrid>>>,
+}
+
+impl PartSkinCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Retrieve or build the 4-LDU Voronoi grid for `atlas` part `part_idx` padded by at least `pad`.
+    pub fn get_or_build(&self, atlas: &Atlas, part_idx: usize, pad: f32) -> Option<Arc<SurfaceGrid>> {
+        // Bucket pad to multiples of 4 LDU (min 12 LDU) so similar `cover` queries share grids.
+        let pad_bucket = ((pad.max(12.0) / 4.0).ceil() as u32) * 4;
+        let key = (atlas.uid(), part_idx, pad_bucket);
+        if let Ok(guard) = self.map.read() {
+            if let Some(g) = guard.get(&key) {
+                return Some(Arc::clone(g));
+            }
+        }
+        let fine = atlas.part_fine(part_idx);
+        if fine.is_empty() {
+            return None;
+        }
+        let (pos, normals): (Vec<_>, Vec<_>) =
+            fine.iter().map(|q| (q.pos, q.normal().to_array())).unzip();
+        let grid = Arc::new(SurfaceGrid::try_build(&pos, &normals, 4.0, pad_bucket as f32).ok()?);
+        if let Ok(mut guard) = self.map.write() {
+            // Bound cache memory if caller scans thousands of distinct parts
+            if guard.len() > 512 {
+                guard.clear();
+            }
+            guard.insert(key, Arc::clone(&grid));
+        }
+        Some(grid)
+    }
+}
+
 /// One entry per pose in every list but the last. Heights are in LDU along the surface's normals.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct PoseScores {
@@ -861,19 +924,29 @@ pub struct PoseScores {
 }
 
 /// How well each placed part lies on the surface where it is, without moving it.
-pub fn score_poses(atlas: &Atlas, grid: &SurfaceGrid, query: &PoseQuery) -> PoseScores {
+pub fn score_poses(atlas: &Atlas, grid: &SurfaceGrid, query: &PoseQuery) -> Result<PoseScores> {
+    let cache = PartSkinCache::new();
+    score_poses_cached(atlas, grid, query, &cache)
+}
+
+/// Same as [`score_poses`], reusing cached per-part skin `SurfaceGrid`s across repeated calls.
+pub fn score_poses_cached(
+    atlas: &Atlas,
+    grid: &SurfaceGrid,
+    query: &PoseQuery,
+    cache: &PartSkinCache,
+) -> Result<PoseScores> {
+    query.validate()?;
     let reach2 = query.reach * query.reach;
-    // The skin of each part as a surface of its own, to find the point nearest to one of `grid`
+    let cover2 = query.cover * query.cover;
+    let pad = 3.0 * query.cover;
+    // The skin of each part as a surface of its own, cached across calls
     let mut parts: Vec<usize> = query.poses.iter().filter_map(|p| atlas.part_index(&p.part_id)).collect();
     parts.sort_unstable();
     parts.dedup();
-    let skins: FxHashMap<usize, SurfaceGrid> = parts
+    let skins: FxHashMap<usize, Arc<SurfaceGrid>> = parts
         .into_par_iter()
-        .filter_map(|i| {
-            let (pos, normals): (Vec<_>, Vec<_>) =
-                atlas.part_fine(i).iter().map(|q| (q.pos, q.normal().to_array())).unzip();
-            Some((i, SurfaceGrid::try_build(&pos, &normals, 4.0, 3.0 * query.cover).ok()?))
-        })
+        .filter_map(|i| Some((i, cache.get_or_build(atlas, i, pad)?)))
         .collect();
     let covered = |i: usize, rot: Mat3, pos: Vec3| {
         let Some(skin) = skins.get(&i) else { return (0.0, 0.0) };
@@ -884,13 +957,14 @@ pub fn score_poses(atlas: &Atlas, grid: &SurfaceGrid, query: &PoseQuery) -> Pose
         for s in &grid.sites {
             let (h, m2, n) = skin.sd(to_part * (Vec3::from_array(s.pos) - pos));
             let aside = (m2.sqrt() - gap).max(0.0);
-            let w = (-(h * h + aside * aside) / (query.cover * query.cover)).exp();
+            let w = (-(h * h + aside * aside) / cover2).exp();
             // The nearest skin may be the back of a thin wall
             let cos = (rot * n).dot(decode_oct_normal(s.normal_oct)).abs().min(1.0);
             sum += w;
             angles += w * cos.acos();
         }
-        (sum / grid.sites.len() as f32, (angles / sum.max(1e-6)).to_degrees())
+        let denom = grid.sites.len().max(1) as f32;
+        (sum / denom, if sum > 1e-6 { (angles / sum).to_degrees() } else { 0.0 })
     };
     let rows: Vec<[f32; 9]> = query
         .poses
@@ -926,7 +1000,7 @@ pub fn score_poses(atlas: &Atlas, grid: &SurfaceGrid, query: &PoseQuery) -> Pose
         query.poses.iter().filter(|p| !has_skin(&p.part_id)).map(|p| p.part_id.clone()).collect();
     missing_parts.sort_unstable();
     missing_parts.dedup();
-    PoseScores {
+    Ok(PoseScores {
         score: list(0),
         good: list(1),
         out: list(2),
@@ -937,7 +1011,7 @@ pub fn score_poses(atlas: &Atlas, grid: &SurfaceGrid, query: &PoseQuery) -> Pose
         covered: list(7),
         tilt: list(8),
         missing_parts,
-    }
+    })
 }
 
 fn edt_1d_scratch(
@@ -1299,13 +1373,17 @@ fn clear_pose(
     None
 }
 
-/// The same parts on the other side of the plane x = 0; `None` for parts that have no mirror image.
+/// The same parts on the other side of the plane x = 0; `None` for parts that have no mirror image
+/// or are not present in the atlas.
 pub fn mirror_parts(atlas: &Atlas, parts: &[PlacedPart]) -> Result<Vec<Option<PlacedPart>>> {
     parts
         .iter()
         .map(|p| {
+            if !p.pos.iter().chain(p.rot.iter().flatten()).all(|v| v.is_finite()) {
+                bail!("part {} has non-finite pose values", p.part_id);
+            }
             let Some(idx) = atlas.part_index(&p.part_id) else {
-                bail!("part {} is not in the atlas", p.part_id);
+                return Ok(None);
             };
             let m = atlas.mirrored(idx, row_major_to_mat3(p.rot), Vec3::from_array(p.pos));
             Ok(m.map(|(i, rot, pos)| PlacedPart {

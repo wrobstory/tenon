@@ -170,6 +170,39 @@ const _: () = assert!(std::mem::size_of::<LamClearancePair>() == 80);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
+pub struct LamObstaclePush {
+    pub part_idx: i32,
+    pub lx: f64,
+    pub ly: f64,
+    pub lz: f64,
+    pub px: f64,
+    pub py: f64,
+    pub pz: f64,
+    pub nx: f64,
+    pub ny: f64,
+    pub nz: f64,
+    pub margin: f64,
+    pub weight: f64,
+}
+const _: () = assert!(std::mem::size_of::<LamObstaclePush>() == 96);
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LamCoverObs {
+    pub part_idx: i32,
+    pub lx: f64,
+    pub ly: f64,
+    pub lz: f64,
+    pub sx: f64,
+    pub sy: f64,
+    pub sz: f64,
+    pub inv_sigma2: f64,
+    pub weight: f64,
+}
+const _: () = assert!(std::mem::size_of::<LamCoverObs>() == 72);
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct LamOptWeights {
     pub huber_delta: f64,
     pub out_margin: f64,
@@ -245,6 +278,37 @@ pub struct LamClearancePairCot {
 }
 const _: () = assert!(std::mem::size_of::<LamClearancePairCot>() == 64);
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LamObstaclePushCot {
+    pub lx: f64,
+    pub ly: f64,
+    pub lz: f64,
+    pub px: f64,
+    pub py: f64,
+    pub pz: f64,
+    pub nx: f64,
+    pub ny: f64,
+    pub nz: f64,
+    pub margin: f64,
+    pub weight: f64,
+}
+const _: () = assert!(std::mem::size_of::<LamObstaclePushCot>() == 88);
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LamCoverObsCot {
+    pub lx: f64,
+    pub ly: f64,
+    pub lz: f64,
+    pub sx: f64,
+    pub sy: f64,
+    pub sz: f64,
+    pub inv_sigma2: f64,
+    pub weight: f64,
+}
+const _: () = assert!(std::mem::size_of::<LamCoverObsCot>() == 64);
+
 unsafe extern "C" {
     fn lam_tenon__coarseScreen(
         dim_t: i32,
@@ -280,12 +344,16 @@ unsafe extern "C" {
         dim_c: i32,
         dim_e: i32,
         dim_q: i32,
+        dim_o: i32,
+        dim_v: i32,
         in_poses: *const LamPose6,
         in_init_poses: *const LamPose6,
         in_samples: *const LamSampleObs,
         in_sockets: *const LamSocketPair,
         in_creases: *const LamCreasePull,
         in_clearances: *const LamClearancePair,
+        in_obstacles: *const LamObstaclePush,
+        in_covers: *const LamCoverObs,
         in_weights: LamOptWeights,
         out_0: *mut f64,
         fault_bits: *mut u32,
@@ -297,12 +365,16 @@ unsafe extern "C" {
         dim_c: i32,
         dim_e: i32,
         dim_q: i32,
+        dim_o: i32,
+        dim_v: i32,
         in_poses: *const LamPose6,
         in_init_poses: *const LamPose6,
         in_samples: *const LamSampleObs,
         in_sockets: *const LamSocketPair,
         in_creases: *const LamCreasePull,
         in_clearances: *const LamClearancePair,
+        in_obstacles: *const LamObstaclePush,
+        in_covers: *const LamCoverObs,
         in_weights: LamOptWeights,
         in_d_out: f64,
         out_poses: *mut LamPose6,
@@ -311,6 +383,8 @@ unsafe extern "C" {
         out_sockets: *mut LamSocketPairCot,
         out_creases: *mut LamCreasePullCot,
         out_clearances: *mut LamClearancePairCot,
+        out_obstacles: *mut LamObstaclePushCot,
+        out_covers: *mut LamCoverObsCot,
         out_weights: *mut LamOptWeights,
         fault_bits: *mut u32,
     );
@@ -435,20 +509,35 @@ pub struct AssemblyVjpScratch {
     pub grad_sockets: Vec<LamSocketPairCot>,
     pub grad_creases: Vec<LamCreasePullCot>,
     pub grad_clearances: Vec<LamClearancePairCot>,
+    pub grad_obstacles: Vec<LamObstaclePushCot>,
+    pub grad_covers: Vec<LamCoverObsCot>,
     pub grad_weights: LamOptWeights,
 }
 
 impl AssemblyVjpScratch {
-    pub fn resize_for(&mut self, k: usize, m: usize, c: usize, e: usize, q: usize) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn resize_for(
+        &mut self,
+        k: usize,
+        m: usize,
+        c: usize,
+        e: usize,
+        q: usize,
+        o: usize,
+        v: usize,
+    ) {
         self.grad_poses.resize(k, LamPose6::default());
         self.grad_init_poses.resize(k, LamPose6::default());
         self.grad_samples.resize(m, LamSampleObsCot::default());
         self.grad_sockets.resize(c, LamSocketPairCot::default());
         self.grad_creases.resize(e, LamCreasePullCot::default());
         self.grad_clearances.resize(q, LamClearancePairCot::default());
+        self.grad_obstacles.resize(o, LamObstaclePushCot::default());
+        self.grad_covers.resize(v, LamCoverObsCot::default());
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn call_assembly_energy(
     poses: &[LamPose6],
     init_poses: &[LamPose6],
@@ -456,6 +545,8 @@ pub fn call_assembly_energy(
     sockets: &[LamSocketPair],
     creases: &[LamCreasePull],
     clearances: &[LamClearancePair],
+    obstacles: &[LamObstaclePush],
+    covers: &[LamCoverObs],
     weights: LamOptWeights,
 ) -> Result<f64> {
     if poses.len() != init_poses.len() {
@@ -468,6 +559,8 @@ pub fn call_assembly_energy(
     let d_sock = LamSocketPair::default();
     let d_cr = LamCreasePull::default();
     let d_cl = LamClearancePair::default();
+    let d_ob = LamObstaclePush::default();
+    let d_cv = LamCoverObs::default();
     unsafe {
         lam_tenon__assemblyEnergy(
             poses.len() as i32,
@@ -475,12 +568,16 @@ pub fn call_assembly_energy(
             sockets.len() as i32,
             creases.len() as i32,
             clearances.len() as i32,
+            obstacles.len() as i32,
+            covers.len() as i32,
             ptr_or_dummy(poses, &d_pose),
             ptr_or_dummy(init_poses, &d_pose),
             ptr_or_dummy(samples, &d_samp),
             ptr_or_dummy(sockets, &d_sock),
             ptr_or_dummy(creases, &d_cr),
             ptr_or_dummy(clearances, &d_cl),
+            ptr_or_dummy(obstacles, &d_ob),
+            ptr_or_dummy(covers, &d_cv),
             weights,
             &mut energy,
             &mut faults,
@@ -490,6 +587,7 @@ pub fn call_assembly_energy(
     Ok(energy)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn call_assembly_energy_vjp<'a>(
     poses: &[LamPose6],
     init_poses: &[LamPose6],
@@ -497,6 +595,8 @@ pub fn call_assembly_energy_vjp<'a>(
     sockets: &[LamSocketPair],
     creases: &[LamCreasePull],
     clearances: &[LamClearancePair],
+    obstacles: &[LamObstaclePush],
+    covers: &[LamCoverObs],
     weights: LamOptWeights,
     scratch: &'a mut AssemblyVjpScratch,
 ) -> Result<&'a [LamPose6]> {
@@ -509,6 +609,8 @@ pub fn call_assembly_energy_vjp<'a>(
         sockets.len(),
         creases.len(),
         clearances.len(),
+        obstacles.len(),
+        covers.len(),
     );
 
     let mut faults = 0u32;
@@ -517,6 +619,8 @@ pub fn call_assembly_energy_vjp<'a>(
     let d_sock = LamSocketPair::default();
     let d_cr = LamCreasePull::default();
     let d_cl = LamClearancePair::default();
+    let d_ob = LamObstaclePush::default();
+    let d_cv = LamCoverObs::default();
 
     let mut dm_pose = LamPose6::default();
     let mut dm_pose2 = LamPose6::default();
@@ -524,6 +628,8 @@ pub fn call_assembly_energy_vjp<'a>(
     let mut dm_sock = LamSocketPairCot::default();
     let mut dm_cr = LamCreasePullCot::default();
     let mut dm_cl = LamClearancePairCot::default();
+    let mut dm_ob = LamObstaclePushCot::default();
+    let mut dm_cv = LamCoverObsCot::default();
 
     unsafe {
         lam_tenon__assemblyEnergy__vjp(
@@ -532,12 +638,16 @@ pub fn call_assembly_energy_vjp<'a>(
             sockets.len() as i32,
             creases.len() as i32,
             clearances.len() as i32,
+            obstacles.len() as i32,
+            covers.len() as i32,
             ptr_or_dummy(poses, &d_pose),
             ptr_or_dummy(init_poses, &d_pose),
             ptr_or_dummy(samples, &d_samp),
             ptr_or_dummy(sockets, &d_sock),
             ptr_or_dummy(creases, &d_cr),
             ptr_or_dummy(clearances, &d_cl),
+            ptr_or_dummy(obstacles, &d_ob),
+            ptr_or_dummy(covers, &d_cv),
             weights,
             1.0,
             mut_ptr_or_dummy(&mut scratch.grad_poses, &mut dm_pose),
@@ -546,6 +656,8 @@ pub fn call_assembly_energy_vjp<'a>(
             mut_ptr_or_dummy(&mut scratch.grad_sockets, &mut dm_sock),
             mut_ptr_or_dummy(&mut scratch.grad_creases, &mut dm_cr),
             mut_ptr_or_dummy(&mut scratch.grad_clearances, &mut dm_cl),
+            mut_ptr_or_dummy(&mut scratch.grad_obstacles, &mut dm_ob),
+            mut_ptr_or_dummy(&mut scratch.grad_covers, &mut dm_cv),
             &mut scratch.grad_weights,
             &mut faults,
         );

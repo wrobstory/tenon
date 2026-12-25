@@ -10,9 +10,13 @@ anyhow.workspace = true
 tenon-atlas.workspace = true
 tenon-core.workspace = true
 tenon-cpu.workspace = true
+tenon-ldraw.workspace = true
 glam.workspace = true
 rayon.workspace = true
 serde.workspace = true
 
 [build-dependencies]
 cc = "1.9"
+
+[dev-dependencies]
+serde_json.workspace = true

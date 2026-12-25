@@ -7,34 +7,34 @@ Tenon separates **offline catalog baking** (run once per LDraw library update) f
 1. **`tenon-ldraw`** recursively parses LDraw `.dat`/`.ldr`/`.mpd` files in parallel using a shared `RwLock<FxHashMap<PathBuf, Arc<ParsedFile>>>` parse cache so shared primitives (`stud.dat`, `box5.dat`, `4-4cyli.dat`) are parsed once instead of 100,000+ times.
    - MPD parsing is strictly block-aware: preambles before the first `0 FILE` are discarded, `0 NOFILE` ends a block, and an embedded `.dat` is one part (`42130 - 60483.dat` is `60483`) unless it only places other parts.
    - Triangles originating inside `stud*.dat` primitives are tagged `is_stud = true` so collision decomposition excludes studs while keeping solid brick bodies intact.
-   - Clean-room connectors are inferred strictly from open LDraw primitives: `stud`/`stud2` (`Stud`, `-Y`), `stud3*`/`stud4*` bottom tubes, at the height of their open end, spread onto the 20-LDU stud lattice + 1×1 hollow undersides (`AntiStud`, `+Y`), `peghole`/`connhole` (`PinHole`), `axlehol*` (`AxleHole`), and `axle.dat` (`Axle`).
-2. **`tenon-atlas`** bakes all qualifying parts into a single 64-byte-aligned binary file (`parts.atlas`, magic `TNAT`), published atomically via sibling temp file + `sync_all()` + `rename()`.
+   - Clean-room connectors are inferred strictly from open LDraw primitives across all 18 kinds: `stud`/`stud2` (`Stud`, `-Y`), `stud3*`/`stud4*` bottom tubes spread onto the 20-LDU stud lattice + 1×1 hollow undersides (`AntiStud`, `+Y`), `peghole`/`connhole` (`PinHole`), `axlehol*` (`AxleHole`), `axle.dat` (`Axle`), `connect*`/`pegs*` (`Pin`), cylinders/clips (`Bar`/`BarHole`), tow balls & jaw sockets (`Ball`/`BallSocket`, storing outward jaw mouth in `arm`), large 12.8/22.9 LDU ball/socket spheres (`BallLarge`/`BallLargeSocket`, radius in `arm.length()`), click & finger hinges (`clh*`, `h1`/`h2`, `Hinge`) plus brick tilt trunnions (`3937`/`3938`), gear teeth & hubs (`tooth*`, `Gear`, pitch radius in `arm.length()`), chain links (`3711`, `ChainPin`/`ChainSocket`), and coaxial wheel rims/tyres (`WheelRim`/`Tyre`).
+2. **`tenon-atlas`** bakes all qualifying parts into a single 64-byte-aligned binary file (`parts.atlas`, magic `TNAT`, v6), published atomically via sibling temp file + `sync_all()` + `rename()`. Solidification combines closed-surface voxel flood-fill with a 3-axis jittered ray-crossing interior recovery fallback for ~100 open LDraw meshes with hairline seams (e.g. `92909`) while keeping 2D cloth/sails empty and pin holes unobstructed.
 3. **`tenon-core`** provides the shared `SurfaceGrid` (3-pass separable Felzenszwalb-Huttenlocher Euclidean Distance Transform), rotation-coset deduplication, and the `ComputeBackend` trait. With `query.grid`, `on_grid.rs` tries the places on a stud grid instead: rough scores from the backend's `score_coarse`, exact ones on the CPU, no refinement.
 4. **Backends (`tenon-metal`, `tenon-cpu`, `tenon-laminate`)** execute coarse screening and fine refinement over the exact same `CoarsePoseTask` and `RefineTask` structs.
 
 ---
 
-## 2. Binary `parts.atlas` v5 Layout
+## 2. Binary `parts.atlas` v6 Layout
 
 All sections are 64-byte aligned for direct zero-copy `mmap` slicing (`bytemuck::Pod`) and Apple Metal unified-memory buffer sharing:
 
 | Section | Element Type | Size | Notes |
 |---|---|---:|---|
-| `AtlasHeader` | `AtlasHeader` | 144 B | Magic `TNAT`, version `5`, flags (`FLAG_HAS_COLORS`, `FLAG_LITTLE_ENDIAN`), offsets & lengths |
+| `AtlasHeader` | `AtlasHeader` | 144 B | Magic `TNAT`, version `6`, flags (`FLAG_HAS_COLORS`, `FLAG_LITTLE_ENDIAN`), offsets & lengths |
 | `parts` | `PartRecord` | 128 B | `color_bits: [u64; 4]`, `bbox_min/max`, `total_area`, `max_extent`, `mid_extent`, `axis_area`, `sym_flags` (mirror planes, and the part that is the mirror image with its orientation, often the part itself), table slices |
 | `strings` | UTF-8 bytes | var | Part IDs and descriptions (validated UTF-8 at `Atlas::open()`) |
 | `coarse` | `SkinPoint` | **16 B** | 64 stratified skin points/part: `pos: [f32; 3]` + octahedral 2×16-bit `normal_oct: u32` |
 | `fine` | `SkinPoint` | **16 B** | 1024 stratified skin points/part |
 | `outlines` | `OutlineView` | 640 B | 3 orthographic views/part: `64×64` bitmask, centroid, PCA aspect ratio, 32 DC-normalized radial Fourier bins |
-| `connectors` | `ConnectorRecord` | 44 B | Local `pos`, unit `axis`, `kind` (`Stud`, `AntiStud`, `PinHole`, `AxleHole`, `Axle`, `Pin`, `Bar`, `BarHole` (clips as well), `Ball`, `BallSocket`, `Hinge` (half of a click hinge)), `half_len`: pins, axles and holes are segments around `pos`, studs and anti-studs points; `arm`: one arm of an axle's or axle hole's cross |
-| `boxes` | `SolidBox` | 12 B | Boxes inside the part's plastic, studs included, holes and hollows left empty (`solid.rs`), largest first, in 1/32 LDU |
+| `connectors` | `ConnectorRecord` | 44 B | Local `pos`, unit `axis`, `kind` (0..17: `Stud`, `AntiStud`, `PinHole`, `AxleHole`, `Axle`, `Pin`, `Bar`, `BarHole`, `Ball`, `BallSocket`, `Hinge`, `BallLarge`, `BallLargeSocket`, `Gear`, `ChainPin`, `ChainSocket`, `WheelRim`, `Tyre`), `half_len`, and `arm` (axle cross arm, tow-ball socket outward mouth, or covariant radius vector for `BallLarge*`/`Gear`/`WheelRim`/`Tyre`) |
+| `boxes` | `SolidBox` | 12 B | Boxes inside the part's plastic, studs included, holes and hollows left empty (`solid.rs`), largest first, in `1/16 LDU` (±2,047.9 LDU range) |
 | `color_ovf` | `u16` | 2 B | Overflow color IDs `>= 256` |
 
 Renamed parts (`~Moved to`), obsolete ones and subparts (`~`), aliases (`=`), the positions of a moving part (`80028-f1`) and parts longer than 640 LDU are baked as **lookup only**: `check_model` finds them under their own ID, searches skip them. A printed or stickered part (`71711p01`, `3069bd01`) that is not in the atlas is looked up as the plain one, which has the same shape.
 
-`check_model` limits: about 45 parts have no closed interior in LDraw (chains, nets, strings) and never overlap; `joints` leave out tyres on rims, chain links, parts that slide on an axle, brick and plate hinges and big ball joints (radius 12.8 LDU); overlaps shallower than about 1.5 LDU between round parts can be missed.
+`check_model` limits: truly open 2D sheets (cloth, sails, nets, strings) have no solid interior and never collide; overlaps shallower than about 1.5 LDU between curved shells can occasionally be missed, and shallow (`<= 3.0 LDU`) tooth-interlock grazes between verified meshing `Gear↔Gear` or `ChainPin↔Gear` pairs are intentionally suppressed.
 
-`Atlas::open()` validates every header offset, alignment, UTF-8 slice, record range, and finite bounding box before returning, and assigns a unique monotonic `Atlas::uid()` so GPU backends can safely cache device buffers across multiple atlases.
+`Atlas::open()` validates every header offset, alignment, UTF-8 slice, record range, per-box `min <= max`, and finite bounding box before returning, and assigns a unique monotonic `Atlas::uid()` so GPU backends can safely cache device buffers across multiple atlases.
 
 ---
 

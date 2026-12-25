@@ -32,7 +32,7 @@ pub use optimizer::{
     AssemblyOptConfig, AssemblyOptProblem, AssemblyOptReport, AssemblyPartSpec,
     ClearanceConstraintSpec, CreaseConstraintSpec, OptimizedPartResult, SocketConstraintSpec,
     SocketGapSummary, TargetSurfaceSpec, axis_angle_to_mat3, mat3_to_axis_angle, optimize_assembly,
-    optimize_assembly_with_grids,
+    optimize_assembly_with_grids, optimize_assembly_with_grids_and_obstacles,
 };
 
 struct LaminatePreparedSurface {
@@ -252,6 +252,7 @@ impl ComputeBackend for LaminateBackend {
                         out_penalty: task.r2[3],
                     },
                 )
+                .map(|(r, t, _, _, _)| (r, t))
             })
             .collect();
 
@@ -347,8 +348,9 @@ impl ComputeBackend for LaminateBackend {
 mod tests {
     use super::*;
     use crate::ffi::{
-        AssemblyVjpScratch, LamClearancePair, LamCreasePull, LamOptWeights, LamPose6, LamSampleObs,
-        LamSocketPair, call_assembly_energy, call_assembly_energy_vjp,
+        AssemblyVjpScratch, LamClearancePair, LamCoverObs, LamCreasePull, LamObstaclePush,
+        LamOptWeights, LamPose6, LamSampleObs, LamSocketPair, call_assembly_energy,
+        call_assembly_energy_vjp,
     };
     use glam::DVec3;
 
@@ -405,6 +407,8 @@ mod tests {
         }];
         let creases: Vec<LamCreasePull> = Vec::new();
         let clearances: Vec<LamClearancePair> = Vec::new();
+        let obstacles: Vec<LamObstaclePush> = Vec::new();
+        let covers: Vec<LamCoverObs> = Vec::new();
         let weights = LamOptWeights {
             huber_delta: 3.0,
             out_margin: 1.5,
@@ -414,11 +418,11 @@ mod tests {
         };
 
         let e0 = call_assembly_energy(
-            &poses, &init_poses, &samples, &sockets, &creases, &clearances, weights,
+            &poses, &init_poses, &samples, &sockets, &creases, &clearances, &obstacles, &covers, weights,
         ).unwrap();
         let mut scratch = AssemblyVjpScratch::default();
         let g = call_assembly_energy_vjp(
-            &poses, &init_poses, &samples, &sockets, &creases, &clearances, weights, &mut scratch,
+            &poses, &init_poses, &samples, &sockets, &creases, &clearances, &obstacles, &covers, weights, &mut scratch,
         ).unwrap();
 
         // Check central FD on part 1's rx and tx
@@ -427,8 +431,8 @@ mod tests {
         let mut p_minus = poses.clone();
         p_plus[1].rx += h;
         p_minus[1].rx -= h;
-        let fd_rx = (call_assembly_energy(&p_plus, &init_poses, &samples, &sockets, &creases, &clearances, weights).unwrap()
-            - call_assembly_energy(&p_minus, &init_poses, &samples, &sockets, &creases, &clearances, weights).unwrap())
+        let fd_rx = (call_assembly_energy(&p_plus, &init_poses, &samples, &sockets, &creases, &clearances, &obstacles, &covers, weights).unwrap()
+            - call_assembly_energy(&p_minus, &init_poses, &samples, &sockets, &creases, &clearances, &obstacles, &covers, weights).unwrap())
             / (2.0 * h);
         assert!((g[1].rx - fd_rx).abs() < 1e-6, "vjp rx={} fd={}", g[1].rx, fd_rx);
 
@@ -437,7 +441,7 @@ mod tests {
         let mut m2 = [[0.0f64; 6]; 2];
         for step in 1..=120 {
             let grads = call_assembly_energy_vjp(
-                &poses, &init_poses, &samples, &sockets, &creases, &clearances, weights, &mut scratch,
+                &poses, &init_poses, &samples, &sockets, &creases, &clearances, &obstacles, &covers, weights, &mut scratch,
             ).unwrap();
             let bc1 = 1.0 - 0.85f64.powi(step);
             let bc2 = 1.0 - 0.99f64.powi(step);
@@ -458,12 +462,194 @@ mod tests {
             poses[1].tz -= upd[5];
         }
         let e_final = call_assembly_energy(
-            &poses, &init_poses, &samples, &sockets, &creases, &clearances, weights,
+            &poses, &init_poses, &samples, &sockets, &creases, &clearances, &obstacles, &covers, weights,
         ).unwrap();
         assert!(
             e_final < e0 * 1e-3,
             "Laminate AD optimizer should converge near zero: e0={e0} e_final={e_final} pose1={:?}",
             poses[1]
         );
+    }
+
+    #[test]
+    fn test_optimize_assembly_obstacle_sdf_repulsion_and_coverage() {
+        use std::fs;
+        use tenon_atlas::builder::{BuildConfig, build_atlas};
+        use tenon_ldraw::{LDrawLibrary, PlacedPart};
+
+        let dir = std::env::temp_dir().join(format!("tenon-lam-v02-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("parts")).unwrap();
+
+        let r = 20.0f32;
+        let h = 20.0f32;
+        let c = [(-r, -r), (r, -r), (r, r), (-r, r)];
+        let mut dat = String::from("0 Test Block\n");
+        for i in 0..4 {
+            let ((ax, az), (bx, bz)) = (c[i], c[(i + 1) % 4]);
+            dat.push_str(&format!("4 16 {ax} 0 {az} {bx} 0 {bz} {bx} {h} {bz} {ax} {h} {az}\n"));
+        }
+        dat.push_str(&format!(
+            "4 16 -{r} 0 -{r} {r} 0 -{r} {r} 0 {r} -{r} 0 {r}\n\
+             4 16 -{r} {h} {r} {r} {h} {r} {r} {h} -{r} -{r} {h} -{r}\n"
+        ));
+        fs::write(dir.join("parts/9100.dat"), dat).unwrap();
+
+        let atlas_path = dir.join("test.atlas");
+        build_atlas(
+            &LDrawLibrary::open(&[&dir]).unwrap(),
+            None,
+            &atlas_path,
+            &BuildConfig::default(),
+        )
+        .unwrap();
+        let atlas = Atlas::open(&atlas_path).unwrap();
+
+        let mut pts = Vec::new();
+        let mut nrms = Vec::new();
+        for ix in -10..=10 {
+            for iz in -10..=10 {
+                pts.push([ix as f32 * 2.0, 0.0, iz as f32 * 2.0]);
+                nrms.push([0.0, -1.0, 0.0]);
+            }
+        }
+        let surface = TargetSurfaceSpec {
+            points: pts,
+            normals: nrms,
+            cell: 4.0,
+            pad: 32.0,
+        };
+        let eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+        // (A) Fixed-obstacle SDF repulsion
+        let prob_obs = AssemblyOptProblem {
+            surfaces: vec![surface.clone()],
+            parts: vec![AssemblyPartSpec {
+                part_id: "9100".into(),
+                surface_index: 0,
+                rotation: eye,
+                translation: [10.0, 0.0, 0.0],
+                locked: false,
+                surface_weight: 0.25,
+            }],
+            sockets: Vec::new(),
+            creases: Vec::new(),
+            clearances: Vec::new(),
+            obstacles: vec![PlacedPart {
+                part_id: "9100".into(),
+                color: 4,
+                rot: eye,
+                pos: [-22.0, 0.0, 0.0],
+            }],
+            config: AssemblyOptConfig {
+                outer_iters: 10,
+                inner_steps: 35,
+                lr_trans: 1.2,
+                obstacle_margin: 1.0,
+                obstacle_weight: 25.0,
+                reg_weight: 0.0,
+                ..Default::default()
+            },
+        };
+        let rep_obs = optimize_assembly(&atlas, &prob_obs).unwrap();
+        assert!(
+            rep_obs.before_max_obstacle_overlap_ldu > 5.0,
+            "expected initial overlap > 5 LDU, got {}",
+            rep_obs.before_max_obstacle_overlap_ldu
+        );
+        assert!(
+            rep_obs.after_max_obstacle_overlap_ldu < 0.25,
+            "expected obstacle SDF repulsion to clear overlap (< 0.25 LDU), got {} (pos={:?})",
+            rep_obs.after_max_obstacle_overlap_ldu,
+            rep_obs.parts[0].translation
+        );
+
+        // (B) Smooth Gaussian surface coverage pull
+        let prob_cov = AssemblyOptProblem {
+            surfaces: vec![surface],
+            parts: vec![AssemblyPartSpec {
+                part_id: "9100".into(),
+                surface_index: 0,
+                rotation: eye,
+                translation: [26.0, 0.0, 0.0],
+                locked: false,
+                surface_weight: 0.5,
+            }],
+            sockets: Vec::new(),
+            creases: Vec::new(),
+            clearances: Vec::new(),
+            obstacles: Vec::new(),
+            config: AssemblyOptConfig {
+                outer_iters: 10,
+                inner_steps: 35,
+                lr_trans: 1.2,
+                cover_weight: 400.0,
+                cover_sigma: 16.0,
+                reg_weight: 0.0,
+                ..Default::default()
+            },
+        };
+        let rep_cov = optimize_assembly(&atlas, &prob_cov).unwrap();
+        assert!(
+            rep_cov.after_covered > rep_cov.before_covered + 0.15,
+            "expected smooth coverage to improve significantly: before={} after={} pos={:?}",
+            rep_cov.before_covered,
+            rep_cov.after_covered,
+            rep_cov.parts[0].translation
+        );
+
+        // (C) H2 regression: `auto_clearance: true` pushes two overlapping moving parts apart via real SDF repulsion!
+        let prob_ac = AssemblyOptProblem {
+            surfaces: vec![prob_obs.surfaces[0].clone()],
+            parts: vec![
+                AssemblyPartSpec {
+                    part_id: "9100".into(),
+                    surface_index: 0,
+                    rotation: eye,
+                    translation: [-15.0, 0.0, 0.0],
+                    locked: false,
+                    surface_weight: 0.2,
+                },
+                AssemblyPartSpec {
+                    part_id: "9100".into(),
+                    surface_index: 0,
+                    rotation: eye,
+                    translation: [15.0, 0.0, 0.0],
+                    locked: false,
+                    surface_weight: 0.2,
+                },
+            ],
+            sockets: Vec::new(),
+            creases: Vec::new(),
+            clearances: Vec::new(),
+            obstacles: Vec::new(),
+            config: AssemblyOptConfig {
+                outer_iters: 10,
+                inner_steps: 30,
+                lr_trans: 1.2,
+                auto_clearance: true,
+                auto_clearance_weight: 20.0,
+                obstacle_margin: 0.5,
+                reg_weight: 0.0,
+                ..Default::default()
+            },
+        };
+        let rep_ac = optimize_assembly(&atlas, &prob_ac).unwrap();
+        let dx_after = (rep_ac.parts[1].translation[0] - rep_ac.parts[0].translation[0]).abs();
+        assert!(
+            dx_after >= 39.0,
+            "auto_clearance should separate overlapping 40-LDU blocks (initial dx=30 -> >=39), got {dx_after}"
+        );
+
+        // (D) M16 regression: invalid config & mirrored det<0 rotations must fail cleanly
+        let mut bad_cfg = prob_obs.clone();
+        bad_cfg.config.huber_delta = 0.0;
+        assert!(optimize_assembly(&atlas, &bad_cfg).is_err());
+        let mut bad_rot = prob_obs;
+        bad_rot.parts[0].rotation = [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        assert!(optimize_assembly(&atlas, &bad_rot).is_err());
+        assert!(serde_json::from_str::<AssemblyOptConfig>(r#"{"cover_wieght": 1.0}"#).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

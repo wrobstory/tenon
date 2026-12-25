@@ -372,7 +372,7 @@ fn test_score_poses() {
         CpuBackend::new().prepare_surface(&points, &vec![[0.0, -1.0, 0.0]; 1681], 4.0, 48.0).unwrap();
     let up = |y: f32| PlacedPart { pos: [0.0, -y, 0.0], ..at("9000", 0.0) };
     let poses = vec![up(0.0), up(10.0), up(-10.0), up(200.0), at("777", 0.0)];
-    let s = score_poses(&atlas, surface.grid(), &PoseQuery { poses, ..Default::default() });
+    let s = score_poses(&atlas, surface.grid(), &PoseQuery { poses, ..Default::default() }).unwrap();
     let close = |list: &[f32], want: [f32; 5]| {
         assert!(list.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.6), "{list:?}, not {want:?}");
     };
@@ -388,7 +388,7 @@ fn test_score_poses() {
     // Turned by 30 degrees it covers less, and the angle shows
     let (sin, cos) = 30f32.to_radians().sin_cos();
     let turned = PlacedPart { rot: [[cos, -sin, 0.0], [sin, cos, 0.0], [0.0, 0.0, 1.0]], ..up(0.0) };
-    let t = score_poses(&atlas, surface.grid(), &PoseQuery { poses: vec![up(0.0), turned], ..Default::default() });
+    let t = score_poses(&atlas, surface.grid(), &PoseQuery { poses: vec![up(0.0), turned], ..Default::default() }).unwrap();
     assert!(t.covered[1] < 0.6 * t.covered[0] && t.covered[1] > 0.05, "{:?}", t.covered);
     assert!(t.tilt[0] < 1.0 && (t.tilt[1] - 30.0).abs() < 1.0, "{:?}", t.tilt);
 }

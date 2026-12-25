@@ -39,8 +39,9 @@ Or in `claude_desktop_config.json`:
   2. Call `search_prepared_surface` repeatedly with different anchors, `symmetric: true/false`, `min_extent`/`max_extent`, `colors`, or `out_penalty`.
   3. Call `release_surface` when moving on to a different region of the model.
 - **Remember LDraw Y-down**: `-Y` is up, `20 LDU = 1 stud`, `8 LDU = 1 plate`, `24 LDU = 1 brick`. For `symmetric: true`, anchors must lie on or near `x = 0` (within 10 LDU; they are moved onto it).
-- **Jointly fit neighboring panels**: after finding candidate parts via `search_prepared_surface`, call `optimize_assembly` to co-optimize multiple parts simultaneously against one or more fairing surfaces, shared seam/stud sockets, crease targets, and `auto_clearance: true`.
-- **Always validate your `.ldr` / `.mpd`**: call `check_model` after every structural edit to confirm `collision_count == 0` (or inspect exact overlap depths) and locate open stud/pin/axle attachment points (`open_sockets`).
+- **Jointly fit neighboring panels**: after finding candidate parts via `search_prepared_surface`, call `optimize_assembly` to co-optimize multiple parts simultaneously against one or more fairing surfaces, shared seam/stud sockets, crease targets, fixed `obstacles` (smooth SDF repulsion), `auto_clearance: true`, and optional `config.cover_weight` smooth coverage.
+- **Solve mounts & check kinematics natively**: use `free_connectors` to find unobstructed attachment mouths, `solve_two_pins` / `solve_pin_and_link` for tilted Technic links, `solve_ball_mount` for 2/3-ball tow-ball mounts (enforces the 38° socket-plate cone and solid obstacles), `check_sweep` for steering forks/swingarms, and `check_mobility` to verify rigid frames (`free_dofs == 0`) vs. intentional mechanism DOFs.
+- **Always validate your `.ldr` / `.mpd`**: call `check_model` after every structural edit to confirm `collision_count == 0` (or inspect exact overlap depths), verify `groups` connectivity across all 18 connector kinds (including gears, chains/sprockets, big ball joints, hinges, and tyres), and locate open attachment points (`open_sockets`).
 
 ---
 
@@ -53,4 +54,4 @@ Or in `claude_desktop_config.json`:
   - [`AGENTS.md`](AGENTS.md) — full operational & contributor rules
   - [`docs/architecture.md`](docs/architecture.md) — internals & adding new GPU backends
   - [`docs/laminate.md`](docs/laminate.md) — Laminate `.lam`/`.lay` & `@grad` AD guide
-  - [`docs/mcp-and-python.md`](docs/mcp-and-python.md) — MCP schemas, Python API, & C-ABI v2
+  - [`docs/mcp-and-python.md`](docs/mcp-and-python.md) — MCP schemas, Python API, & C-ABI v3

@@ -1,6 +1,7 @@
 //! Portable multi-core CPU compute backend (Rayon + f32), plus corrected hierarchical 2D
 //! silhouette search and clean-room static collision / directional connector verification.
 
+pub mod kinematics;
 pub mod outline;
 pub mod verify;
 
@@ -156,7 +157,7 @@ fn refine_one_task(
         off: task.r1[3],
         out_penalty: task.r2[3],
     };
-    let Some((r_ref, t_ref)) =
+    let Some((r_ref, t_ref, score, good, out)) =
         refine_analytic_icp(grid, center_local, pts, pt_area, r0, t0, sym, crit)
     else {
         return RefineResult {
@@ -168,16 +169,6 @@ fn refine_one_task(
         };
     };
 
-    let (score, good, out) = score_points_full(
-        grid,
-        pts,
-        pt_area,
-        r_ref,
-        t_ref,
-        task.r0[3],
-        task.r1[3],
-        task.r2[3],
-    );
     RefineResult {
         scores: [score, good, out, 1.0],
         r0: [r_ref.x_axis.x, r_ref.y_axis.x, r_ref.z_axis.x, 0.0],
@@ -195,15 +186,23 @@ pub struct ScoreCriteria {
     pub out_penalty: f32,
 }
 
-/// Analytic Point-to-Plane IRLS (damped Gauss-Newton with Huber/soft-L1 weights).
+#[derive(Clone, Copy)]
+struct BestFull {
+    s: f32,
+    good: u32,
+    out: u32,
+    r: Mat3,
+    t: Vec3,
+}
+
+/// Analytic 2-stage Point-to-Plane IRLS (damped Gauss-Newton with Huber/soft-L1 weights).
 ///
-/// Returns the best-SCORING pose of the whole descent, not the last one: the descent minimizes
-/// distance to the surface, so on a small target a part can slide past its best position. Each step
-/// already looks up everything the score needs, so tracking it costs almost nothing.
+/// Stage layout (exact parity with `kernels.metal`):
+/// - `iter == 0`: full `pts` (establishes exact baseline `best` so result never regresses below start)
+/// - `iter == 1..=9`: stride-4 (256 points when `pts.len() >= 512`) for fast convergence through gates
+/// - `iter == 10..=11`: full `pts` at the final 9-LDU gate for sub-LDU accuracy
 ///
-/// Never early-exits before reaching the final 9-LDU gate (`iter >= 4`), factors out the
-/// uniform sample area `pt_area`, and uses identical `L2` translation norm clamping (<= 25 LDU)
-/// for both symmetric and free solves.
+/// Returns `(rot, pos, score, good, out)` directly so callers never need a redundant scoring pass.
 pub fn refine_analytic_icp(
     grid: &SurfaceGrid,
     center_local: Vec3,
@@ -213,19 +212,46 @@ pub fn refine_analytic_icp(
     mut t: Vec3,
     sym: bool,
     crit: ScoreCriteria,
-) -> Option<(Mat3, Vec3)> {
+) -> Option<(Mat3, Vec3, f32, f32, f32)> {
     let off2 = crit.off * crit.off;
-    let mut best: Option<(f32, Mat3, Vec3)> = None;
+    let mut best: Option<BestFull> = None;
+    let mut best_s4: Option<(f32, Mat3, Vec3)> = None;
     const GATES: [f32; 12] = [28.0, 28.0, 28.0, 20.0, 20.0, 16.0, 16.0, 12.0, 12.0, 9.0, 9.0, 9.0];
     const INV_ROT_SCALE: f32 = 1.0 / 50.0;
     const INV_HUBER_DELTA: f32 = 1.0 / 3.0;
     const M2_MAX: f32 = 81.0;
 
-    // Minimum active sample count equivalent to `active_area >= 1500.0`
-    let min_active_count = (1500.0 / pt_area.max(1e-6)).ceil() as u32;
-    let abs_lam = 1e-2 / pt_area.max(1e-6);
+    let half_w = 0.5 * pt_area;
+    let to_out = |b: BestFull| -> (Mat3, Vec3, f32, f32, f32) {
+        let good = (b.good as f32) * half_w;
+        let out = (b.out as f32) * half_w;
+        (b.r, b.t, good - crit.out_penalty * out, good, out)
+    };
+    let count_full = |rc: Mat3, tc: Vec3| -> (u32, u32) {
+        let mut ng = 0u32;
+        let mut no = 0u32;
+        for sp in pts {
+            let q = rc * Vec3::from_array(sp.pos) + tc;
+            let (h, m2, n_s) = grid.sd(q);
+            let c = n_s.dot(rc * sp.normal()).abs();
+            let on = m2 < off2;
+            if on && h.abs() < crit.tol && c > 0.93 {
+                ng += 1;
+            }
+            if (on || m2 < 1600.0) && h > crit.tol && c > 0.5 {
+                no += 1;
+            }
+        }
+        (ng, no)
+    };
 
+    let mut early_exit = false;
     for (iter, &h_gate) in GATES.iter().enumerate() {
+        let step = if pts.len() >= 512 && (1..=9).contains(&iter) { 4usize } else { 1usize };
+        let eff_area = (pt_area * (step as f32)).max(1e-6);
+        let min_active_count = (1500.0 / eff_area).ceil() as u32;
+        let abs_lam = 1e-2 / eff_area;
+
         let c_world = r * center_local + t;
         let pivot = if sym {
             Vec3::new(0.0, c_world.y, c_world.z)
@@ -241,7 +267,7 @@ pub fn refine_analytic_icp(
             let mut a = [[0.0f32; 3]; 3];
             let mut b = [0.0f32; 3];
 
-            for sp in pts {
+            for sp in pts.iter().step_by(step) {
                 let q = r * Vec3::from_array(sp.pos) + t;
                 let (h, m2, n_s) = grid.sd(q);
                 let c = n_s.dot(r * sp.normal()).abs();
@@ -265,9 +291,14 @@ pub fn refine_analytic_icp(
                 }
             }
 
-            keep_best(&mut best, n_good, n_out, crit.out_penalty, r, t);
+            if step == 1 {
+                keep_best_full(&mut best, n_good, n_out, crit.out_penalty, r, t);
+            } else {
+                keep_best_s4(&mut best_s4, n_good, n_out, crit.out_penalty, r, t);
+            }
             if active_count < min_active_count {
-                return best.map(|(_, r, t)| (r, t));
+                early_exit = true;
+                break;
             }
             for row in 0..3 {
                 for col in 0..row {
@@ -280,7 +311,8 @@ pub fn refine_analytic_icp(
                 a[i][i] += lam;
             }
             let Some(v) = solve_spd(&a, &b) else {
-                return best.map(|(_, r, t)| (r, t));
+                early_exit = true;
+                break;
             };
             let wx = (v[0] * INV_ROT_SCALE).clamp(-0.35, 0.35);
             let mut dt = Vec3::new(0.0, v[1], v[2]);
@@ -291,15 +323,15 @@ pub fn refine_analytic_icp(
             let dr = rodrigues(Vec3::new(wx, 0.0, 0.0));
             r = dr * r;
             t = pivot + dr * (t - pivot) + dt;
-            // Only allow convergence break once inside the final 9-LDU gate!
-            if iter >= 9 && wx.abs() < 1e-4 && dlen < 0.03 {
+            // Only allow convergence break once inside the final full-res 9-LDU gate!
+            if iter >= 10 && wx.abs() < 1e-4 && dlen < 0.03 {
                 break;
             }
         } else {
             let mut a = [[0.0f32; 6]; 6];
             let mut b = [0.0f32; 6];
 
-            for sp in pts {
+            for sp in pts.iter().step_by(step) {
                 let q = r * Vec3::from_array(sp.pos) + t;
                 let (h, m2, n_s) = grid.sd(q);
                 let c = n_s.dot(r * sp.normal()).abs();
@@ -323,9 +355,14 @@ pub fn refine_analytic_icp(
                 }
             }
 
-            keep_best(&mut best, n_good, n_out, crit.out_penalty, r, t);
+            if step == 1 {
+                keep_best_full(&mut best, n_good, n_out, crit.out_penalty, r, t);
+            } else {
+                keep_best_s4(&mut best_s4, n_good, n_out, crit.out_penalty, r, t);
+            }
             if active_count < min_active_count {
-                return best.map(|(_, r, t)| (r, t));
+                early_exit = true;
+                break;
             }
             for row in 0..6 {
                 for col in 0..row {
@@ -338,7 +375,8 @@ pub fn refine_analytic_icp(
                 a[i][i] += lam;
             }
             let Some(v) = solve_spd(&a, &b) else {
-                return best.map(|(_, r, t)| (r, t));
+                early_exit = true;
+                break;
             };
             let mut omega = Vec3::new(v[0], v[1], v[2]) * INV_ROT_SCALE;
             let olen = omega.length();
@@ -353,23 +391,60 @@ pub fn refine_analytic_icp(
             let dr = rodrigues(omega);
             r = dr * r;
             t = pivot + dr * (t - pivot) + dt;
-            if iter >= 9 && olen < 1e-4 && dlen < 0.03 {
+            if iter >= 10 && olen < 1e-4 && dlen < 0.03 {
                 break;
             }
         }
     }
 
-    let (score, _, _) =
-        score_points_full(grid, pts, 2.0, r, t, crit.tol, crit.off, crit.out_penalty);
-    match best {
-        Some((s, r_best, t_best)) if s > score => Some((r_best, t_best)),
-        _ => Some((r, t)),
+    if early_exit {
+        // Rescue best intermediate stride-4 pose if we exited early before full-res polish
+        if let Some((s4, r4, t4)) = best_s4 {
+            if s4 > 0.0 {
+                let (ng, no) = count_full(r4, t4);
+                keep_best_full(&mut best, ng, no, crit.out_penalty, r4, t4);
+            }
+        }
+        return best.map(to_out);
+    }
+
+    // Score final pose on full `pts`; ties go to final pose
+    let (fin_g, fin_o) = count_full(r, t);
+    let fin_s = (fin_g as f32) - crit.out_penalty * (fin_o as f32);
+    let mut chosen = match best {
+        Some(b) if b.s > fin_s => b,
+        _ => BestFull { s: fin_s, good: fin_g, out: fin_o, r, t },
+    };
+    // If an intermediate stride-4 step peaked higher than our full-res poses, verify it on full `pts`
+    if let Some((s4, r4, t4)) = best_s4 {
+        if s4 * 4.0 > chosen.s {
+            let (ng, no) = count_full(r4, t4);
+            let s_full = (ng as f32) - crit.out_penalty * (no as f32);
+            if s_full > chosen.s {
+                chosen = BestFull { s: s_full, good: ng, out: no, r: r4, t: t4 };
+            }
+        }
+    }
+    Some(to_out(chosen))
+}
+
+#[inline]
+fn keep_best_full(
+    best: &mut Option<BestFull>,
+    n_good: u32,
+    n_out: u32,
+    out_penalty: f32,
+    r: Mat3,
+    t: Vec3,
+) {
+    let s = (n_good as f32) - out_penalty * (n_out as f32);
+    if s > 0.0 && best.is_none_or(|b| s > b.s) {
+        *best = Some(BestFull { s, good: n_good, out: n_out, r, t });
     }
 }
 
-/// Remember the pose if it has the best (area-free) score so far.
 #[inline]
-fn keep_best(
+fn keep_best_s4(
     best: &mut Option<(f32, Mat3, Vec3)>,
     n_good: u32,
     n_out: u32,
@@ -423,11 +498,12 @@ mod tests {
         // Perturb pose by ~6 deg and ~4 LDU
         let r_pert = rodrigues(Vec3::new(0.08, -0.06, 0.05));
         let t_pert = Vec3::new(2.5, 4.0, -2.0);
-        let (r_fit, t_fit) =
+        let (r_fit, t_fit, score, good, out) =
             refine_analytic_icp(&grid, Vec3::ZERO, &skin, 16.0, r_pert, t_pert, false, CRIT)
                 .expect("ICP should converge");
 
-        let (score, good, out) = score_points_full(&grid, &skin, 16.0, r_fit, t_fit, 5.0, 7.0, 0.8);
+        let (score2, good2, out2) = score_points_full(&grid, &skin, 16.0, r_fit, t_fit, 5.0, 7.0, 0.8);
+        assert!((score - score2).abs() < 1e-4 && (good - good2).abs() < 1e-4 && (out - out2).abs() < 1e-4);
         assert!(good > 1800.0 && out < 50.0, "score={score} good={good} out={out}");
     }
 
@@ -454,10 +530,11 @@ mod tests {
             let r = rodrigues(Vec3::new(0.0, 0.0, -0.3 + 0.015 * k as f32));
             let t = Vec3::new(-12.0 + 0.6 * k as f32, 3.0, 4.0);
             let start = score_points_full(&grid, &skin, 4.0, r, t, 5.0, 7.0, 0.8).0;
-            if let Some((r1, t1)) =
+            if let Some((r1, t1, end_ret, _, _)) =
                 refine_analytic_icp(&grid, Vec3::ZERO, &skin, 4.0, r, t, false, CRIT)
             {
                 let end = score_points_full(&grid, &skin, 4.0, r1, t1, 5.0, 7.0, 0.8).0;
+                assert!((end - end_ret).abs() < 1e-4, "returned score mismatch: {end} vs {end_ret}");
                 assert!(end >= start, "start {k}: {start} -> {end}");
             }
         }

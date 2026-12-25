@@ -11,11 +11,12 @@ Tenon replaces minutes-long brute-force Python/SciPy part-search and collision s
 - **Pluggable `ComputeBackend` architecture**:
   - **Apple Metal (`tenon-metal`)**: Native `objc2-metal` backend on macOS with runtime MSL compilation, unified-memory cached atlas buffers, 32-lane SIMD-group lockstep kernels (**zero threadgroup memory, zero barriers**), and specialized 3-DOF symmetric / 6-DOF free analytic ICP pipelines (`MTLMathMode::Safe`).
   - **Portable CPU (`tenon-cpu`)**: Multi-core Rayon backend running everywhere (Linux, macOS, Windows) with exact bit-for-bit `round_ties_even()` parity against Metal `rint()`.
-  - **Optional Laminate Backend + `@grad` Pose Optimizer (`tenon-laminate`)**: Single-source `.lam`/`.lay` kernels compiled to multi-threaded C99 + Apple Metal shaders (checked in — **zero Go/`lam` toolchain required to build**), plus a differentiable multi-part 6-DOF LEGO fairing & connector pose optimizer verified to `2.09e-11` relative error against central finite differences.
+  - **Optional Laminate Backend + `@grad` Pose Optimizer (`tenon-laminate`)**: Single-source `.lam`/`.lay` kernels compiled to multi-threaded C99 + Apple Metal shaders (checked in — **zero Go/`lam` toolchain required to build**), plus a differentiable multi-part 6-DOF LEGO fairing, connector, fixed-obstacle SDF repulsion, and smooth surface-coverage pose optimizer verified to `2.36e-11` relative error against central finite differences.
   - **Extensible**: Add Vulkan/`wgpu` or CUDA by implementing just 3 trait methods (`prepare_surface`, `score_coarse`, `refine_batch`); all orchestration, coset deduplication, and deterministic ranking live once in `tenon-core`.
-- **Zero-copy `mmap` binary part catalog (`parts.atlas`)**: Compiles an entire LDraw library in about 25 s (4 threads) into a 187 MB 64-byte-aligned binary file that memory-maps and validates in **about 0.35 ms** (5 ms the first time).
-- **Clean-room open source**: Extracts studs, tube-derived anti-stud receptor grids, Technic pins, axles and their holes, and solid collision boxes directly from open CC-BY-4.0 LDraw `.dat` primitives — **zero proprietary BrickLink Studio files**.
-- **Built for both humans and AI agents**: Single `tenon` CLI, persistent stateful **MCP stdio server** (`tenon mcp`), panic-safe **C-ABI v2 `cdylib`** (`libtenon`), and zero-copy **Python/NumPy** bindings (`python/tenon`).
+- **Zero-copy `mmap` binary part catalog (`parts.atlas` v6)**: Compiles an entire LDraw library into a 64-byte-aligned binary file (supporting parts up to ±2,048 LDU and open-mesh ray-parity solidization fallback for parts with hairline mesh seams) that memory-maps and validates in **under 1 ms**.
+- **Clean-room open source & full LEGO joint coverage**: Extracts all 18 connector kinds — studs, anti-studs, Technic pins/holes, axles/axle-holes, bars/clips, tow balls/sockets (with 38° jaw-wall cone frames), big Technic/Constraction ball joints (12.8 & 22.9 LDU), click/finger/tilt hinges, meshing spur & bevel gears, Technic chain links & sprockets, and tyres on wheel rims — directly from open CC-BY-4.0 LDraw `.dat` primitives (**zero proprietary BrickLink Studio files**).
+- **Kinematic, clearance & mounting solvers (`v0.2`)**: Built-in clear-mouth open-connector queries (`free_connectors`), exact 2D Technic pin & link solvers (`solve_two_pins`, `solve_pin_and_link`), 2-ball (+ roll sweep) & 3-ball tripod panel mounting (`solve_ball_mount` enforcing the 38° socket-plate cone and solid obstacle clearance), swept-motion collision verification (`check_sweep` for steering forks & swingarms), and infinitesimal kinematic rigidity/DOF analysis (`check_mobility`).
+- **Built for both humans and AI agents**: Single `tenon` CLI, persistent stateful **MCP stdio server** (`tenon mcp`), panic-safe **C-ABI v3 `cdylib`** (`libtenon`), and zero-copy **Python/NumPy** bindings (`python/tenon`).
 
 ---
 
@@ -23,43 +24,44 @@ Tenon replaces minutes-long brute-force Python/SciPy part-search and collision s
 
 ```mermaid
 flowchart LR
-    LD["LDraw .dat/.ldr/.mpd + Rebrickable CSV"] --> LDraw["tenon-ldraw (cached parser & clean-room connectors)"]
-    LDraw --> Atlas["tenon-atlas (atomic parts.atlas v5 mmap)"]
+    LD["LDraw .dat/.ldr/.mpd + Rebrickable CSV"] --> LDraw["tenon-ldraw (cached parser & 18 clean-room connectors)"]
+    LDraw --> Atlas["tenon-atlas (atomic parts.atlas v6 mmap + open-mesh solidizer)"]
     Atlas --> Core["tenon-core (SurfaceGrid EDT, coset dedup, ComputeBackend)"]
     Core --> Metal["tenon-metal (Apple Silicon 32-lane lockstep MSL)"]
-    Core --> Cpu["tenon-cpu (Rayon, 2D outline IoU, SAT check)"]
+    Core --> Cpu["tenon-cpu (Rayon, 2D outline IoU, SAT verify, kinematics)"]
     Core --> Lam["tenon-laminate (.lam/.lay C99/Metal + @grad AD optimizer)"]
     Metal & Cpu & Lam --> CLI["tenon CLI & stateful MCP server"]
-    Metal & Cpu & Lam --> FFI["tenon-ffi (libtenon C-ABI v2) -> Python/NumPy"]
+    Metal & Cpu & Lam --> FFI["tenon-ffi (libtenon C-ABI v3) -> Python/NumPy"]
 ```
 
 | Crate | Purpose |
 |---|---|
-| [`crates/tenon-ldraw`](crates/tenon-ldraw) | Cached parallel LDraw `.dat`/`.ldr`/`.mpd` parser, Rebrickable color-availability loader, clean-room connector extractor |
-| [`crates/tenon-atlas`](crates/tenon-atlas) | Offline atomic-publish compiler & validated zero-copy `mmap` catalog (`TNAT` v5, 16-byte octahedral skin points) |
-| [`crates/tenon-core`](crates/tenon-core) | `ComputeBackend` trait, shared search pipeline, $O(N_{\text{voxels}})$ 3-pass separable Voronoi `SurfaceGrid`, rotation-coset deduplication |
-| [`crates/tenon-cpu`](crates/tenon-cpu) | Portable Rayon backend, hierarchical unclipped 2D silhouette matcher, sweep-and-prune OBB SAT + directional 1:1 connector verification |
+| [`crates/tenon-ldraw`](crates/tenon-ldraw) | Cached parallel LDraw `.dat`/`.ldr`/`.mpd` parser, Rebrickable color-availability loader, 18 clean-room connector extractors |
+| [`crates/tenon-atlas`](crates/tenon-atlas) | Offline atomic-publish compiler, voxel flood-fill + open-mesh ray-crossing solidizer, & validated zero-copy `mmap` catalog (`TNAT` v6, 16-byte octahedral skin points) |
+| [`crates/tenon-core`](crates/tenon-core) | `ComputeBackend` trait, shared search pipeline, $O(N_{\text{voxels}})$ 3-pass separable Voronoi `SurfaceGrid`, `PartSkinCache`, rotation-coset deduplication, `PlacedSolid` OBB & SDF queries |
+| [`crates/tenon-cpu`](crates/tenon-cpu) | Portable Rayon backend, hierarchical unclipped 2D silhouette matcher, OBB SAT + spatial-hashed joint verifier, & v0.2 kinematics (`free_connectors`, `solve_two_pins`, `solve_pin_and_link`, `solve_ball_mount`, `check_sweep`, `check_mobility`) |
 | [`crates/tenon-metal`](crates/tenon-metal) | Native Apple Silicon Metal GPU backend (`objc2-metal`; compiles as an unavailable stub on non-Apple OSes) |
-| [`crates/tenon-laminate`](crates/tenon-laminate) | Optional Laminate backend (`--backend laminate`) + `@grad` differentiable multi-part pose optimizer (`tenon optimize-assembly`) |
-| [`crates/tenon-ffi`](crates/tenon-ffi) | Panic-safe C-ABI v2 `cdylib` (`libtenon`) with private per-engine Rayon pool and persistent `PreparedSurface` handles |
-| [`crates/tenon-cli`](crates/tenon-cli) | Single `tenon` binary (`build-atlas`, `info`, `search-surface`, `search-outline`, `check`, `optimize-assembly`, `bench`, `mcp`) |
+| [`crates/tenon-laminate`](crates/tenon-laminate) | Optional Laminate backend (`--backend laminate`) + `@grad` differentiable multi-part pose optimizer (`tenon optimize-assembly`) with fixed-obstacle SDF repulsion & smooth coverage |
+| [`crates/tenon-ffi`](crates/tenon-ffi) | Panic-safe C-ABI v3 `cdylib` (`libtenon`) with private per-engine Rayon pool and persistent `PreparedSurface` handles |
+| [`crates/tenon-cli`](crates/tenon-cli) | Single `tenon` binary (`build-atlas`, `info`, `search-surface`, `search-outline`, `check`, `free-connectors`, `check-sweep`, `check-mobility`, `optimize-assembly`, `bench`, `mcp`) |
 
 ---
 
 ## Apple M5 Benchmarks
 
-Measured on Apple M5 (4 Performance + 6 Efficiency cores, 24 GB unified memory) against 3,913 searchable parts and 1,741 names that are only looked up (official and unofficial LDraw libraries, `bench/parts.atlas`, 187 MB) and parametric NSR500V motorcycle fairing surfaces (`bench/gen_nsr_surfaces.py`). Use Metal for searches: 1024 points per part and 12 refinement steps find better fits, and cost the CPU backends 2–5 s.
+Measured on Apple M5 (4 Performance + 6 Efficiency cores, 24 GB unified memory) against **5,241 parts** (official + unofficial LDraw libraries, 70,982 connectors, 173 MB `parts.atlas` v6) and parametric NSR500V motorcycle fairing surfaces (`bench/gen_nsr_surfaces.py`). Use Metal for searches: 1,024 fine points per part with 2-stage 12-iteration analytic ICP run in **23–56 ms** on Metal (**50–100×** faster than CPU).
 
-| Workload | Legacy Python | Tenon CPU (4t) | **Tenon Metal (M5)** | Tenon Laminate (C99) | Top-25 Parity |
+| Workload | Legacy Python | Tenon CPU (4t) | **Tenon Metal (M5)** | Tenon Laminate (C99) | Top-25 Parity / Notes |
 |---|---:|---:|---:|---:|---|
-| `cheek` (4,800 pts, 69.6k poses, 18.5k refined) | >170,000 ms | 4,639 ms | **41 ms** | 5,326 ms | Metal 24/25 shared; Lam **25/25 exact** |
-| `white` (11,202 pts, sym, 25.9k poses, 11.6k refined) | ~171,000 ms | 2,119 ms | **79 ms** | 2,202 ms | Metal **25/25 exact**; Lam **25/25 exact** |
-| `under` (4,800 pts, 73.5k poses, 18.2k refined) | ~300,000 ms | 2,610 ms | **81 ms** | 3,132 ms | Metal 25/25 shared; Lam **25/25 exact** |
-| `screen` (7,840 pts, sym, 24.6k poses, 12.4k refined) | ~70,000 ms | 2,550 ms | **51 ms** | 2,556 ms | Metal 25/25 shared; Lam **25/25 exact** |
-| `search-outline` (2D polygon silhouette) | 601,000 ms | **7.77 ms** | — | — | Unclipped rotated IoU + Fourier shortlist |
-| `check` (LEGO 42130, 1,954 parts checked) | — | **142 ms** | — | — | SAT on solid boxes, 3,815 mated connectors |
-| `build-atlas` (12,946 LDraw files -> 5,570 parts) | — | **10–30 s** | — | — | Once per library; `mmap` + validate in under 1 ms |
-| `optimize-assembly` (2 coupled fairings + seam socket) | — | — | — | **115.4 ms** (280 VJP evals) | Socket gap `19.94 → 0.31 LDU`, `med_rel=2.09e-11` |
+| `cheek` (4,800 pts, 73.1k poses, 17.5k refined) | >170,000 ms | 2,776 ms | **55.9 ms** | 4,077 ms | Metal **25/25 shared** (20/25 exact); Lam **25/25 exact** |
+| `white` (11,202 pts, sym, 26.5k poses, 10.2k refined) | ~171,000 ms | 1,694 ms | **23.4 ms** | 1,639 ms | Metal **25/25 exact**; Lam **25/25 exact** |
+| `under` (4,800 pts, 80.5k poses, 17.1k refined) | ~300,000 ms | 2,657 ms | **47.1 ms** | 3,656 ms | Metal **25/25 exact**; Lam **25/25 exact** |
+| `screen` (7,840 pts, sym, 23.8k poses, 10.7k refined) | ~70,000 ms | 2,334 ms | **23.3 ms** | 1,289 ms | Metal **25/25 exact**; Lam **25/25 exact** |
+| `check` (~1,300-part GP motorcycles, 18 joint kinds) | — | **15–19 ms** | — | — | Solid-box SAT + 5,500+ mated connectors |
+| `free-connectors` (~1,300-part GP motorcycles) | — | **27–46 ms** | — | — | Clear-mouth corridor ray/OBB check (~1,000 clear) |
+| `check-mobility` (full ~1,300-part GP motorcycles) | — | **0.26–2.0 s** | — | — | Exact pin elim + leaf peel + BFS sparse Givens QR |
+| `build-atlas` (22,504 LDraw files -> 5,241 parts) | — | **33.1 s** (8t) | — | — | Once per library (299 ms index; 173 MB v6 atlas) |
+| `optimize-assembly` (2 coupled fairings + `auto_clearance`) | — | — | — | **130.3 ms** (280 VJP evals) | Socket gap `7.04 → 0.67 LDU`, `med_rel=2.36e-11` |
 
 ---
 
@@ -156,9 +158,9 @@ with Engine("parts.atlas", backend="auto", threads=4) as eng:
 
 - **[`AGENTS.md`](AGENTS.md)** — Authoritative guide for AI coding/design agents using Tenon (golden rules, coordinate conventions, MCP recipes, and contributor workflow).
 - **[`CLAUDE.md`](CLAUDE.md)** — Claude Code / Claude Desktop MCP setup and fast LEGO design loop.
-- **[`docs/architecture.md`](docs/architecture.md)** — Binary `parts.atlas` v5 format, Voronoi EDT, Metal 32-lane lockstep kernels, clean-room connectors, and implementing custom backends (Vulkan/`wgpu`/CUDA).
-- **[`docs/laminate.md`](docs/laminate.md)** — Laminate `.lam`/`.lay` kernels, `@grad` differentiable multi-part assembly optimizer, and `lam check -all -grad -backend all` verification.
-- **[`docs/mcp-and-python.md`](docs/mcp-and-python.md)** — Complete MCP JSON-RPC 2.0 tool schemas, Python NumPy wrapper API, and C-ABI v2 (`libtenon`) reference.
+- **[`docs/architecture.md`](docs/architecture.md)** — Binary `parts.atlas` v6 format, open-mesh solidization, Voronoi EDT, Metal 32-lane lockstep kernels, 18 clean-room connectors, and implementing custom backends (Vulkan/`wgpu`/CUDA).
+- **[`docs/laminate.md`](docs/laminate.md)** — Laminate `.lam`/`.lay` kernels, `@grad` differentiable multi-part assembly optimizer (with fixed-obstacle SDF repulsion & smooth coverage), and `lam check -all -grad -backend all` verification.
+- **[`docs/mcp-and-python.md`](docs/mcp-and-python.md)** — Complete MCP JSON-RPC 2.0 tool schemas, Python NumPy wrapper API, and C-ABI v3 (`libtenon`) reference.
 
 ---
 

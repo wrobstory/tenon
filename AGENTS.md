@@ -12,8 +12,13 @@ This file is the authoritative instruction manual for AI agents (Claude, Codex, 
 2. **Never write ad-hoc Python/SciPy brute-force part-search loops** over LDraw `.dat` files when Tenon is available. One `search_prepared_surface` call searches the entire catalog (60,000+ coarse poses + 13,000+ analytic 6-DOF ICP refinements) in milliseconds.
 3. **Prepare a surface once, query many times.** Call `prepare_surface` once per target skin cloud, reuse the returned `surface_id` across anchor tweaks, color filters, and extent sweeps via `search_prepared_surface`, and call `release_surface` when finished (cap: 32 live surfaces per MCP session).
 4. **Keep `--threads 4` on laptops** (the default). Running all E+P cores on thermal-constrained laptops hurts sustained throughput and heats the machine; Metal GPU already runs 10–30× faster than CPU without spinning up fans.
-5. **Always run `check_model` (`tenon check`) after editing `.ldr` or `.mpd` files** to catch overlaps and inspect open stud/pin/axle sockets before moving to the next sub-assembly.
-6. **Use `optimize_assembly` when placing coupled panels or mechanisms.** Single-part surface search optimizes one part at a time; when two or more panels share a fairing crease, stud/pin socket, or clearance constraint, pass them jointly to `optimize_assembly` (Laminate `@grad` reverse-mode AD) to co-optimize all 6-DOF poses simultaneously.
+5. **Always run `check_model` (`tenon check`) and `check_mobility` (`tenon check-mobility`) after editing `.ldr` or `.mpd` files** to catch overlaps, check joint connectivity (`groups`), verify kinematic rigidity (`free_dofs == 0` for structural assemblies, or expected steering/suspension DOFs), and inspect clear open sockets (`free_connectors`).
+6. **Never write ad-hoc Python mounting/kinematics/sweep scripts when Tenon provides them natively**:
+   - Use `free_connectors` instead of scanning open holes manually (verifies unobstructed insertion corridors against all solid boxes).
+   - Use `solve_two_pins` and `solve_pin_and_link` for tilted Technic mounts.
+   - Use `solve_ball_mount` for 2-ball (+ roll) and 3-ball tripod tow-ball mounts (automatically enforces the 38° sideways socket-plate cone limit and solid obstacle clearance).
+   - Use `check_sweep` to test steering forks, swingarms, or hinged fairings across their full angular range.
+   - Use `optimize_assembly` (Laminate `@grad` reverse-mode AD) when co-optimizing multiple coupled panels with shared sockets, fixed `obstacles` (smooth SDF repulsion), and `config.cover_weight` (smooth Gaussian coverage).
 
 ---
 
@@ -54,8 +59,14 @@ Tenon strictly follows standard **LDraw coordinates** throughout every API:
    - `parts`: `[{part_id, surface_index, rotation, translation, locked, surface_weight}]`.
    - `sockets`: inter-part connector or seam pairs (`part_a/pos_a/axis_a` ↔ `part_b/pos_b/axis_b`, where mated axes oppose: `axis_a + axis_b ≈ 0`).
    - `creases`: local-point-to-world-point anchors (`part_index`, `local_pos`, `target_pos`, `weight`).
-   - `clearances` or `config.auto_clearance: true`: soft collision barriers between adjacent parts.
-6. **Verify physical buildability**: call `check_model` (`tolerance_ldu: 0.35`) with your `.ldr` / `.mpd` file or a list of placed `parts`. From Python, `check_parts` does the same in memory, and `overlap_depths` tests many placements of a part next to its neighbours in under a millisecond. To rank poses you made yourself by how close they lie to a surface, use `score_poses` instead of a nearest-point loop. Look for zero unintended overlaps, an empty `missing_parts` (those are not checked) and a single entry in `groups` (parts connected by `joints`; tyres, chain links, sliding gears, brick and plate hinges and big ball joints are not recognized as joints). `turned_axles` should be empty too, except on parts that move; `holes_apart` tells whether turning the axle alone (near 0) would do. `open_sockets` lists free studs, pins, axles and holes to attach to.
+   - `obstacles`: stationary placed parts (`[{part_id, rot, pos}]`) whose solid boxes generate smooth half-space SDF repulsion (`config.obstacle_margin`, `config.obstacle_weight`).
+   - `clearances` or `config.auto_clearance: true`: soft collision barriers between adjacent moving parts.
+   - `config.cover_weight` / `config.cover_sigma`: optional smooth Gaussian target-coverage pull (`1 - exp(-d^2 / sigma^2)`) to slide panels into optimal fairing coverage while holding sockets and obstacle clearance.
+6. **Mount & verify physical buildability**:
+   - Call `free_connectors` to find open studs, pins, axles, sockets, or holes whose outward insertion corridor is actually unobstructed by neighboring solid plastic.
+   - Call `solve_two_pins`, `solve_pin_and_link`, or `solve_ball_mount` to place tilted Technic struts or 2/3-ball tow-ball fairing mounts (respecting the 38° sideways socket jaw wall and solid obstacles).
+   - Call `check_model` (`tolerance_ldu: 0.35`) with your `.ldr` / `.mpd` file or placed `parts` (`check_parts` in Python; `overlap_depths` for fast candidate collision filtering; `score_poses` to rank your own poses against a prepared surface). `joints` recognizes all 18 connector kinds: studs, pins, axles, bars/clips, tow balls, big Technic/Constraction ball joints (12.8 & 22.9 LDU), click/finger/tilt hinges, spur & bevel gears, chain links & sprockets (suppressing shallow tooth-interlock grazes), and tyres on wheel rims. Look for zero unintended overlaps, empty `missing_parts`, a single entry in `groups`, and empty `turned_axles` (except on moving parts).
+   - Call `check_mobility` to confirm kinematic rigidity (`free_dofs == 0` for structural sub-frames, or exact expected mechanism DOFs) and `check_sweep` to verify steering forks, swingarms, or hinged doors clear the bodywork across their full angular travel.
 
 ---
 
@@ -75,6 +86,9 @@ tenon --threads 4 mcp --atlas parts.atlas --backend auto
 tenon search-surface --atlas parts.atlas --surface surface.json --backend auto --json-out
 tenon search-outline --atlas parts.atlas --query outline.json --json-out
 tenon check --atlas parts.atlas --model assembly.ldr --tolerance 0.35 --json-out
+tenon free-connectors --atlas parts.atlas --model assembly.ldr --kinds PinHole,AxleHole --json-out
+tenon check-mobility --atlas parts.atlas --model assembly.ldr --json-out
+tenon check-sweep --atlas parts.atlas --model assembly.ldr --moving 10,11,12 --pivot 0,-200,-400 --axis 0,1,0 --min-deg -30 --max-deg 30 --json-out
 tenon optimize-assembly --atlas parts.atlas --problem opt_problem.json --json-out
 tenon bench --atlas parts.atlas --surface surface.json --iters 5
 ```
@@ -92,13 +106,13 @@ Full JSON schemas for every MCP tool and Python binding live in [`docs/mcp-and-p
    - All backends (`tenon-cpu`, `tenon-metal`, `tenon-laminate`, and any future `wgpu`/CUDA backend) implement only the 3 methods on `tenon_core::ComputeBackend`: `prepare_surface`, `score_coarse`, and `refine_batch`. Do **not** duplicate `search_surface` orchestration in backends.
    - Grid quantization MUST use round-half-to-even (`f32::round_ties_even()` on CPU, `rint()` on Metal, exact ties-to-even `roundClamp512` in Laminate).
    - Scoring MUST use exact integer sample counts multiplied once by `0.5 * pt_area`.
-   - ICP refinement MUST NOT early-exit before reaching the final 9-LDU gate (`iter >= 9` of 12), MUST return the best-scoring pose of the descent rather than the last one, and MUST use `L2` translation norm clamping `<= 25.0` LDU.
+   - ICP refinement uses a 2-stage schedule (`iter == 0` full 1,024 pts, `iter == 1..=9` stride-4 256 pts with best-of-loop rescue, `iter == 10..=11` + final full 1,024 pts), MUST NOT early-exit before reaching the final 9-LDU gate (`iter >= 9` of 12), MUST return the best-scoring pose of the descent rather than the last one, and MUST use `L2` translation norm clamping `<= 25.0` LDU.
    - Metal pipelines MUST compile with `MTLMathMode::Safe`, verify `threadExecutionWidth == 32`, and check `MTLCommandBuffer::status()`.
 3. **Atlas safety (`tenon-atlas`)**:
-   - Magic bytes are `TNAT`, version `2`, little-endian flag set.
-   - `Atlas::open()` MUST validate every section offset, alignment, UTF-8 string span, point/connector/box index range, and finite bounds before returning.
-   - `build_atlas` MUST publish atomically via sibling temp file + `sync_all()` + `fs::rename()` so active `mmap` readers never `SIGBUS`.
-4. **C-ABI v2 safety (`tenon-ffi`)**:
+   - Magic bytes are `TNAT`, version `6`, little-endian flag set; `SolidBox` uses `1/16 LDU` quantization (±2,047.9 LDU range) with per-box `min <= max` validation.
+   - `Atlas::open()` MUST validate every section offset, alignment, UTF-8 string span, point/connector/box index range, per-box bounds, and finite extents before returning.
+   - `build_atlas` MUST publish atomically via sibling temp file + `sync_all()` + `rename()` so active `mmap` readers never `SIGBUS`.
+4. **C-ABI v3 safety (`tenon-ffi`)**:
    - Every `unsafe extern "C"` function MUST wrap execution in `catch_unwind`, validate inputs strictly, report failures via `tenon_last_error()`, and never mutate the host process's global Rayon thread pool (use the per-`TenonEngine` private pool).
    - Bump `TENON_ABI_VERSION` (and Python `EXPECTED_ABI_VERSION`) on any breaking C-ABI change.
 5. **Optional `tenon-laminate` feature**:

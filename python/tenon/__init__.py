@@ -12,7 +12,10 @@ from typing import Iterable, Sequence
 
 import numpy as np
 
-EXPECTED_ABI_VERSION = 2
+EXPECTED_ABI_VERSION = 3
+
+_LIB_LOCK = threading.Lock()
+_CACHED_LIB: ctypes.CDLL | None = None
 
 
 def _find_library() -> Path:
@@ -111,9 +114,125 @@ def _load_lib() -> ctypes.CDLL:
         lib.tenon_optimize_assembly_json.argtypes = [c_void_p, c_char_p]
         lib.tenon_optimize_assembly_json.restype = c_void_p
 
+    lib.tenon_free_connectors_json.argtypes = [c_void_p, c_char_p]
+    lib.tenon_free_connectors_json.restype = c_void_p
+
+    lib.tenon_check_sweep_json.argtypes = [c_void_p, c_char_p]
+    lib.tenon_check_sweep_json.restype = c_void_p
+
+    lib.tenon_check_mobility_json.argtypes = [c_void_p, c_char_p]
+    lib.tenon_check_mobility_json.restype = c_void_p
+
+    lib.tenon_solve_two_pins_json.argtypes = [c_char_p]
+    lib.tenon_solve_two_pins_json.restype = c_void_p
+
+    lib.tenon_solve_pin_and_link_json.argtypes = [c_char_p]
+    lib.tenon_solve_pin_and_link_json.restype = c_void_p
+
+    lib.tenon_solve_ball_mount_json.argtypes = [c_void_p, c_char_p]
+    lib.tenon_solve_ball_mount_json.restype = c_void_p
+
     lib.tenon_free_string.argtypes = [c_void_p]
     lib.tenon_free_string.restype = None
     return lib
+
+
+def _get_lib() -> ctypes.CDLL:
+    global _CACHED_LIB
+    with _LIB_LOCK:
+        if _CACHED_LIB is None:
+            _CACHED_LIB = _load_lib()
+        return _CACHED_LIB
+
+
+def _take_json_from(lib: ctypes.CDLL, ptr: int):
+    if not ptr:
+        err_ptr = lib.tenon_last_error()
+        msg = "unknown error"
+        if err_ptr:
+            try:
+                raw = ctypes.cast(err_ptr, ctypes.c_char_p).value
+                if raw:
+                    msg = raw.decode("utf-8")
+            finally:
+                lib.tenon_free_string(err_ptr)
+        raise RuntimeError(f"Tenon returned null pointer: {msg}")
+    try:
+        raw = ctypes.cast(ptr, ctypes.c_char_p).value
+        data = json.loads(raw.decode("utf-8"))
+    finally:
+        lib.tenon_free_string(ptr)
+    if isinstance(data, dict) and "error" in data:
+        raise RuntimeError(data["error"])
+    return data
+
+
+def _model_or_parts_payload(model_or_parts: str | Path | Sequence[dict]) -> dict:
+    if isinstance(model_or_parts, (str, Path)):
+        return {"model_path": str(model_or_parts)}
+    return {"parts": list(model_or_parts)}
+
+
+def solve_two_pins(
+    local_a: Sequence[float],
+    local_b: Sequence[float],
+    frame_a: Sequence[float],
+    frame_b: Sequence[float],
+    plane_normal: Sequence[float],
+    *,
+    base_rot=None,
+    allow_swap: bool = True,
+    max_mismatch_ldu: float = 2.5,
+) -> list[dict]:
+    """Exact 2D in-plane rigid placement aligning two local holes/pins onto two frame holes/pins."""
+    lib = _get_lib()
+    payload: dict = {
+        "local_a": [float(v) for v in local_a],
+        "local_b": [float(v) for v in local_b],
+        "frame_a": [float(v) for v in frame_a],
+        "frame_b": [float(v) for v in frame_b],
+        "plane_normal": [float(v) for v in plane_normal],
+        "allow_swap": bool(allow_swap),
+        "max_mismatch_ldu": float(max_mismatch_ldu),
+    }
+    if base_rot is not None:
+        payload["base_rot"] = base_rot
+    return _take_json_from(lib, lib.tenon_solve_two_pins_json(_dumps(payload)))
+
+
+def solve_pin_and_link(
+    local_pivot: Sequence[float],
+    local_attach: Sequence[float],
+    frame_pivot: Sequence[float],
+    frame_anchors: Sequence[Sequence[float]],
+    plane_normal: Sequence[float],
+    *,
+    base_rot=None,
+    target_angle_deg: float | None = None,
+    angle_range_deg: Sequence[float] | None = None,
+    link_lengths_ldu: Sequence[float] = (),
+    max_mismatch_ldu: float = 1.5,
+    top: int = 20,
+) -> list[dict]:
+    """Exact 2D pin-and-link solver for tilted Technic mounts using standard beams & L-beams."""
+    lib = _get_lib()
+    payload: dict = {
+        "local_pivot": [float(v) for v in local_pivot],
+        "local_attach": [float(v) for v in local_attach],
+        "frame_pivot": [float(v) for v in frame_pivot],
+        "frame_anchors": [[float(v) for v in p] for p in frame_anchors],
+        "plane_normal": [float(v) for v in plane_normal],
+        "link_lengths_ldu": [float(v) for v in link_lengths_ldu],
+        "max_mismatch_ldu": float(max_mismatch_ldu),
+        "top": int(top),
+    }
+    if base_rot is not None:
+        payload["base_rot"] = base_rot
+    if target_angle_deg is not None:
+        payload["target_angle_deg"] = float(target_angle_deg)
+    if angle_range_deg is not None:
+        payload["angle_range_deg"] = [float(angle_range_deg[0]), float(angle_range_deg[1])]
+    return _take_json_from(lib, lib.tenon_solve_pin_and_link_json(_dumps(payload)))
 
 
 def _dumps(obj) -> bytes:
@@ -212,7 +331,7 @@ class Engine:
         backend: str = "auto",
         threads: int = 4,
     ) -> None:
-        self._lib = _load_lib()
+        self._lib = _get_lib()
         self._lock = threading.RLock()
         self._handle = self._lib.tenon_engine_new(
             str(atlas_path).encode("utf-8"),
@@ -380,7 +499,12 @@ class Engine:
             return self._take_json(ptr)
 
     def optimize_assembly(self, problem: dict) -> dict:
-        """Jointly optimize 6-DOF poses of multiple coupled LEGO parts via Laminate @grad AD."""
+        """Jointly optimize 6-DOF poses of multiple coupled LEGO parts via Laminate @grad AD.
+
+        Supports target `surfaces`, `sockets`, `creases`, `clearances`, fixed `obstacles`
+        (smooth half-space SDF repulsion), and `config.cover_weight` / `config.cover_sigma`
+        (smooth Gaussian surface coverage).
+        """
         with self._lock:
             if not self._handle:
                 raise RuntimeError("Engine is closed")
@@ -389,4 +513,181 @@ class Engine:
             ptr = self._lib.tenon_optimize_assembly_json(
                 self._handle, _dumps(problem)
             )
+            return self._take_json(ptr)
+
+    def free_connectors(
+        self,
+        model_or_parts: str | Path | Sequence[dict],
+        *,
+        region: Sequence[Sequence[float | None]] | None = None,
+        kinds: Sequence[str] = (),
+        min_clearance_ldu: float = 16.0,
+        corridor_radius_ldu: float = 4.5,
+        tolerance_ldu: float = 0.35,
+    ) -> dict:
+        """Find unmated connectors whose outward insertion corridor is clear of solid plastic."""
+        payload = _model_or_parts_payload(model_or_parts)
+        payload.update(
+            {
+                "kinds": list(kinds),
+                "min_clearance_ldu": float(min_clearance_ldu),
+                "corridor_radius_ldu": float(corridor_radius_ldu),
+                "tolerance_ldu": float(tolerance_ldu),
+            }
+        )
+        if region is not None:
+            payload["region"] = region
+        with self._lock:
+            if not self._handle:
+                raise RuntimeError("Engine is closed")
+            ptr = self._lib.tenon_free_connectors_json(self._handle, _dumps(payload))
+            return self._take_json(ptr)
+
+    def check_sweep(
+        self,
+        model_or_parts: str | Path | Sequence[dict],
+        moving_indices: Sequence[int],
+        pivot: Sequence[float],
+        axis: Sequence[float],
+        angle_min_deg: float,
+        angle_max_deg: float,
+        *,
+        steps: int = 25,
+        tolerance_ldu: float = 0.35,
+    ) -> dict:
+        """Sweep a moving sub-assembly around `(pivot, axis)` and detect collisions against static parts."""
+        payload = _model_or_parts_payload(model_or_parts)
+        payload.update(
+            {
+                "moving_indices": [int(i) for i in moving_indices],
+                "pivot": [float(v) for v in pivot],
+                "axis": [float(v) for v in axis],
+                "angle_min_deg": float(angle_min_deg),
+                "angle_max_deg": float(angle_max_deg),
+                "steps": int(steps),
+                "tolerance_ldu": float(tolerance_ldu),
+            }
+        )
+        with self._lock:
+            if not self._handle:
+                raise RuntimeError("Engine is closed")
+            ptr = self._lib.tenon_check_sweep_json(self._handle, _dumps(payload))
+            return self._take_json(ptr)
+
+    def check_mobility(
+        self,
+        model_or_parts: str | Path | Sequence[dict],
+        *,
+        ground_indices: Sequence[int] = (),
+        subset_indices: Sequence[int] = (),
+        friction_pins_rigid: bool = False,
+        tolerance_ldu: float = 0.35,
+    ) -> dict:
+        """Infinitesimal kinematic rigidity & DOF analysis (`free_dofs`, `rigid_bodies`, `modes`)."""
+        payload = _model_or_parts_payload(model_or_parts)
+        payload.update(
+            {
+                "ground_indices": [int(i) for i in ground_indices],
+                "subset_indices": [int(i) for i in subset_indices],
+                "friction_pins_rigid": bool(friction_pins_rigid),
+                "tolerance_ldu": float(tolerance_ldu),
+            }
+        )
+        with self._lock:
+            if not self._handle:
+                raise RuntimeError("Engine is closed")
+            ptr = self._lib.tenon_check_mobility_json(self._handle, _dumps(payload))
+            return self._take_json(ptr)
+
+    def solve_two_pins(
+        self,
+        local_a: Sequence[float],
+        local_b: Sequence[float],
+        frame_a: Sequence[float],
+        frame_b: Sequence[float],
+        plane_normal: Sequence[float],
+        *,
+        base_rot=None,
+        allow_swap: bool = True,
+        max_mismatch_ldu: float = 2.5,
+    ) -> list[dict]:
+        """Exact 2D in-plane rigid placement aligning two local holes/pins onto two frame holes/pins."""
+        return solve_two_pins(
+            local_a,
+            local_b,
+            frame_a,
+            frame_b,
+            plane_normal,
+            base_rot=base_rot,
+            allow_swap=allow_swap,
+            max_mismatch_ldu=max_mismatch_ldu,
+        )
+
+    def solve_pin_and_link(
+        self,
+        local_pivot: Sequence[float],
+        local_attach: Sequence[float],
+        frame_pivot: Sequence[float],
+        frame_anchors: Sequence[Sequence[float]],
+        plane_normal: Sequence[float],
+        *,
+        base_rot=None,
+        target_angle_deg: float | None = None,
+        angle_range_deg: Sequence[float] | None = None,
+        link_lengths_ldu: Sequence[float] = (),
+        max_mismatch_ldu: float = 1.5,
+        top: int = 20,
+    ) -> list[dict]:
+        """Exact 2D pin-and-link solver for tilted Technic mounts using standard beams & L-beams."""
+        return solve_pin_and_link(
+            local_pivot,
+            local_attach,
+            frame_pivot,
+            frame_anchors,
+            plane_normal,
+            base_rot=base_rot,
+            target_angle_deg=target_angle_deg,
+            angle_range_deg=angle_range_deg,
+            link_lengths_ldu=link_lengths_ldu,
+            max_mismatch_ldu=max_mismatch_ldu,
+            top=top,
+        )
+
+    def solve_ball_mount(
+        self,
+        target_rot,
+        target_pos: Sequence[float],
+        panel_anchors: Sequence[dict],
+        frame_sockets: Sequence[dict],
+        *,
+        panel_parts: Sequence[dict] = (),
+        obstacles: Sequence[dict] = (),
+        mode: str = "auto",
+        max_side_angle_deg: float = 38.0,
+        max_pair_error_ldu: float = 3.0,
+        roll_step_deg: float = 5.0,
+        tolerance_ldu: float = 0.35,
+        max_overlap_ldu: float = 0.0,
+        top: int = 20,
+    ) -> list[dict]:
+        """Solve 3-ball rigid tripod and 2-ball (+ roll sweep) panel mounts respecting 38-deg socket cones."""
+        payload = {
+            "target_rot": target_rot,
+            "target_pos": [float(v) for v in target_pos],
+            "panel_anchors": list(panel_anchors),
+            "frame_sockets": list(frame_sockets),
+            "panel_parts": list(panel_parts),
+            "obstacles": list(obstacles),
+            "mode": str(mode),
+            "max_side_angle_deg": float(max_side_angle_deg),
+            "max_pair_error_ldu": float(max_pair_error_ldu),
+            "roll_step_deg": float(roll_step_deg),
+            "tolerance_ldu": float(tolerance_ldu),
+            "max_overlap_ldu": float(max_overlap_ldu),
+            "top": int(top),
+        }
+        with self._lock:
+            if not self._handle:
+                raise RuntimeError("Engine is closed")
+            ptr = self._lib.tenon_solve_ball_mount_json(self._handle, _dumps(payload))
             return self._take_json(ptr)

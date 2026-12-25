@@ -1,5 +1,5 @@
-//! Offline parallel builder for `parts.atlas` v5 (atomic temp-file publish, compact 16B skins,
-//! solid boxes, scale-aware normal-checked symmetry, and fixed Fourier descriptors).
+//! Offline parallel builder for `parts.atlas` v6 (atomic temp-file publish, compact 16B skins,
+//! solid boxes with open-mesh fallback, scale-aware normal-checked symmetry, and fixed Fourier descriptors).
 
 use crate::{
     ATLAS_MAGIC, ATLAS_VERSION, AtlasHeader, COARSE_POINTS_PER_PART, ConnectorRecord,
@@ -13,6 +13,7 @@ use bytemuck::{Pod, bytes_of, cast_slice};
 use glam::{Mat3, Vec2, Vec3};
 use rayon::prelude::*;
 use regex::Regex;
+use rustc_hash::FxHashMap;
 use rustfft::{FftPlanner, num_complex::Complex};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -73,6 +74,86 @@ struct BakedPart {
     outlines: [OutlineView; 3],
     connectors: Vec<ConnectorRecord>,
     boxes: Vec<SolidBox>,
+    /// Compact 4-LDU spatial hash grid over part triangles used during symmetry & mirror matching,
+    /// then dropped before writing the atlas file.
+    tri_grid: TriHashGrid,
+}
+
+/// 4-LDU spatial hash grid over a part's triangles for O(1) point-to-mesh queries (tol <= 2 LDU).
+struct TriHashGrid {
+    tris: Vec<([Vec3; 3], Vec3)>,
+    cells: FxHashMap<(i32, i32, i32), Vec<u32>>,
+    large: Vec<u32>,
+}
+
+impl TriHashGrid {
+    const CELL: f32 = 4.0;
+    const INV_CELL: f32 = 1.0 / Self::CELL;
+
+    fn build(tris: Vec<([Vec3; 3], Vec3)>) -> Self {
+        let mut cells: FxHashMap<(i32, i32, i32), Vec<u32>> = FxHashMap::default();
+        let mut large: Vec<u32> = Vec::new();
+        for (idx, &([v0, v1, v2], _)) in tris.iter().enumerate() {
+            let lo = (v0.min(v1).min(v2) * Self::INV_CELL).floor();
+            let hi = (v0.max(v1).max(v2) * Self::INV_CELL).floor();
+            let (x0, y0, z0) = (lo.x as i32, lo.y as i32, lo.z as i32);
+            let (x1, y1, z1) = (hi.x as i32, hi.y as i32, hi.z as i32);
+            // Triangles spanning > 4 cells on any axis go into `large` to prevent hash bloat.
+            if (x1 - x0) > 4 || (y1 - y0) > 4 || (z1 - z0) > 4 {
+                large.push(idx as u32);
+            } else {
+                for x in x0..=x1 {
+                    for y in y0..=y1 {
+                        for z in z0..=z1 {
+                            cells.entry((x, y, z)).or_default().push(idx as u32);
+                        }
+                    }
+                }
+            }
+        }
+        Self { tris, cells, large }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tris.is_empty()
+    }
+
+    /// Return the minimum squared distance to any triangle with matching unsigned normal within `tol`.
+    #[inline]
+    fn min_dist2_within(&self, m: Vec3, mn: Vec3, tol: f32) -> f32 {
+        let tol2 = tol * tol;
+        let mut best2 = f32::INFINITY;
+        let check = |idx: u32, best2: &mut f32| {
+            let ([v0, v1, v2], n) = self.tris[idx as usize];
+            if mn.dot(n).abs() >= 0.70 && (m - v0).dot(n).abs() <= tol {
+                let d2 = point_triangle_dist2(m, v0, v1, v2);
+                if d2 < *best2 {
+                    *best2 = d2;
+                }
+            }
+        };
+        for &idx in &self.large {
+            check(idx, &mut best2);
+        }
+        let lo = ((m - Vec3::splat(tol)) * Self::INV_CELL).floor();
+        let hi = ((m + Vec3::splat(tol)) * Self::INV_CELL).floor();
+        for x in (lo.x as i32)..=(hi.x as i32) {
+            for y in (lo.y as i32)..=(hi.y as i32) {
+                for z in (lo.z as i32)..=(hi.z as i32) {
+                    if let Some(bucket) = self.cells.get(&(x, y, z)) {
+                        for &idx in bucket {
+                            check(idx, &mut best2);
+                            if best2 <= 0.0625 {
+                                // Already inside the 0.25-LDU tight threshold!
+                                return best2;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if best2 <= tol2 { best2 } else { f32::INFINITY }
+    }
 }
 
 const SKIP_PATTERN: &str = concat!(
@@ -127,9 +208,14 @@ pub fn build_atlas<P: AsRef<Path>>(
 
     baked.sort_by(|a, b| a.id.cmp(&b.id));
     let mirrors: Vec<u32> =
-        (0..baked.len()).into_par_iter().map(|i| find_mirror_image(lib, &baked, i)).collect();
+        (0..baked.len()).into_par_iter().map(|i| find_mirror_image(&baked, i)).collect();
     for (part, m) in baked.iter_mut().zip(mirrors) {
         part.sym_flags |= m;
+        part.tri_grid = TriHashGrid {
+            tris: Vec::new(),
+            cells: FxHashMap::default(),
+            large: Vec::new(),
+        };
     }
 
     let mut parts: Vec<PartRecord> = Vec::with_capacity(baked.len());
@@ -411,8 +497,12 @@ fn bake_part(
         seed ^ 0xBF58_476D_1CE4_E5B9,
     );
 
+    let mirror_tris: Vec<([Vec3; 3], Vec3)> =
+        valid_tris.iter().map(|&(t, n, _)| ([t.v0, t.v1, t.v2], n)).collect();
+    let tri_grid = TriHashGrid::build(mirror_tris);
+
     let center = 0.5 * (bmin + bmax);
-    let mut sym_flags = compute_symmetry_flags(&fine, &valid_tris, center, ext);
+    let mut sym_flags = compute_symmetry_flags(&fine, &tri_grid, center, ext);
     if geom.bfc_certified {
         sym_flags |= 1u32 << 3;
     }
@@ -436,7 +526,7 @@ fn bake_part(
         .collect();
 
     let solid_tris: Vec<[Vec3; 3]> = geom.triangles.iter().map(|t| [t.v0, t.v1, t.v2]).collect();
-    let boxes = solid_boxes(&solid_tris);
+    let boxes = solid_boxes(&solid_tris, geom.bfc_certified);
 
     let colors = rebrickable
         .map(|r| r.colors_for(&geom.part_id))
@@ -458,6 +548,7 @@ fn bake_part(
         outlines,
         connectors,
         boxes,
+        tri_grid,
     })
 }
 
@@ -465,7 +556,7 @@ fn bake_part(
 /// parts of the same size and area in every orientation in which the boxes match. Studs, pins and holes
 /// have to end up in the right places first, then as much of the skin as possible: a left door is almost
 /// its own mirror image when stood on its head, but the right door is a better one.
-fn find_mirror_image(lib: &LDrawLibrary, baked: &[BakedPart], idx: usize) -> u32 {
+fn find_mirror_image(baked: &[BakedPart], idx: usize) -> u32 {
     let part = &baked[idx];
     let size = |p: &BakedPart| Vec3::from_array(p.bbox_max) - Vec3::from_array(p.bbox_min);
     let center = |p: &BakedPart| 0.5 * (Vec3::from_array(p.bbox_max) + Vec3::from_array(p.bbox_min));
@@ -479,15 +570,10 @@ fn find_mirror_image(lib: &LDrawLibrary, baked: &[BakedPart], idx: usize) -> u32
         {
             continue;
         }
-        let Some(geom) = lib.load_part(&other.id) else { continue };
-        let tris: Vec<(&Triangle, Vec3, f32)> = geom
-            .triangles
-            .iter()
-            .filter_map(|t| {
-                let n = (t.v1 - t.v0).cross(t.v2 - t.v0);
-                (n.length() > 0.5).then(|| (t, n.normalize(), 0.0))
-            })
-            .collect();
+        let grid = &other.tri_grid;
+        if grid.is_empty() {
+            continue;
+        }
         for s in Reflection::all() {
             let m = s.matrix();
             let turned = (m * size(part)).abs();
@@ -495,13 +581,23 @@ fn find_mirror_image(lib: &LDrawLibrary, baked: &[BakedPart], idx: usize) -> u32
                 continue;
             }
             let map = |p: Vec3| m * (p - center(part)) + center(other);
+            // Check cheap connector mismatch BEFORE touching any triangles
+            let off = connectors_off(&part.connectors, &other.connectors, map, m);
+            if let Some(((best_off, _), _)) = best {
+                if off > best_off {
+                    continue;
+                }
+            }
+            let tight_cap = match best {
+                Some(((best_off, best_misses), _)) if off == best_off => best_misses.saturating_sub(1),
+                _ => usize::MAX,
+            };
             // The part's own mirror planes, found with a wider tolerance, always count
             let plane = j == idx && s.0.is_power_of_two() && part.sym_flags & 0b111 & s.0 != 0;
-            if !plane && count_misses(&part.fine, &tris, map, m, 1.0, MAX_MIRROR_MISSES).is_none() {
+            let Some(misses) = count_misses_dual(&part.fine, grid, map, m, plane, tight_cap) else {
                 continue;
-            }
-            let misses = count_misses(&part.fine, &tris, map, m, 0.25, usize::MAX).unwrap_or(usize::MAX);
-            let rank = (connectors_off(&part.connectors, &other.connectors, map, m), misses);
+            };
+            let rank = (off, misses);
             if best.is_none_or(|(b, _)| rank < b) {
                 best = Some((rank, (j as u32 + 1) << 11 | s.0 << 5));
             }
@@ -525,37 +621,65 @@ fn connectors_off(
         .filter(|c| {
             let (pos, axis) = (map(Vec3::from_array(c.pos)), turn * Vec3::from_array(c.axis));
             !b.iter().any(|d| {
-                // Studs and anti-studs have a direction, the ends of a hole are alike
+                // Only Stud (0) and AntiStud (1) have signed direction; all other connectors are axial/undirected.
                 let cos = axis.dot(Vec3::from_array(d.axis));
+                let signed = c.kind <= 1;
                 c.kind == d.kind
                     && pos.distance(Vec3::from_array(d.pos)) < 1.5
                     && (c.half_len - d.half_len).abs() < 1.5
-                    && if c.half_len == 0.0 { cos > 0.95 } else { cos.abs() > 0.95 }
+                    && if signed { cos > 0.95 } else { cos.abs() > 0.95 }
             })
         })
         .count()
 }
 
+/// Single-pass dual-tolerance miss counter over [`TriHashGrid`]: simultaneously enforces the
+/// 1.0-LDU gate (`<= MAX_MIRROR_MISSES` when `!skip_loose_gate`) and counts 0.25-LDU tight misses
+/// with early exit above `tight_limit`.
+fn count_misses_dual(
+    pts: &[SkinPoint],
+    grid: &TriHashGrid,
+    map: impl Fn(Vec3) -> Vec3,
+    turn: Mat3,
+    skip_loose_gate: bool,
+    tight_limit: usize,
+) -> Option<usize> {
+    let mut loose_misses = 0usize;
+    let mut tight_misses = 0usize;
+    for p in pts.iter().step_by((pts.len() / 256).max(1)) {
+        let (m, mn) = (map(Vec3::from_array(p.pos)), turn * p.normal());
+        let d2 = grid.min_dist2_within(m, mn, 1.0);
+        if d2 > 0.0625 {
+            tight_misses += 1;
+            if tight_misses > tight_limit {
+                return None;
+            }
+            if !skip_loose_gate && d2 > 1.0 {
+                loose_misses += 1;
+                if loose_misses > MAX_MIRROR_MISSES {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(tight_misses)
+}
+
 /// How many of about 256 skin samples, moved by `map`, are not on the triangles (within `tol` and with
 /// the same normal up to sign). `None` if more than `limit`.
-fn count_misses(
+fn count_misses_grid(
     pts: &[SkinPoint],
-    tris: &[(&Triangle, Vec3, f32)],
+    grid: &TriHashGrid,
     map: impl Fn(Vec3) -> Vec3,
     turn: Mat3,
     tol: f32,
     limit: usize,
 ) -> Option<usize> {
     let mut misses = 0;
+    let tol2 = tol * tol;
     for p in pts.iter().step_by((pts.len() / 256).max(1)) {
         let (m, mn) = (map(Vec3::from_array(p.pos)), turn * p.normal());
-        // Unsigned normal test because uncertified parts can flip winding
-        let hit = tris.iter().any(|&(t, n, _)| {
-            mn.dot(n).abs() >= 0.70
-                && (m - t.v0).dot(n).abs() <= tol
-                && point_triangle_dist2(m, t.v0, t.v1, t.v2) <= tol * tol
-        });
-        if !hit {
+        if grid.min_dist2_within(m, mn, tol) > tol2 {
             misses += 1;
             if misses > limit {
                 return None;
@@ -606,7 +730,7 @@ fn sample_stratified(
 /// symmetry along their asymmetric axis).
 fn compute_symmetry_flags(
     pts: &[SkinPoint],
-    tris: &[(&Triangle, Vec3, f32)],
+    grid: &TriHashGrid,
     center: Vec3,
     ext: Vec3,
 ) -> u32 {
@@ -620,7 +744,7 @@ fn compute_symmetry_flags(
         let mut d = Vec3::ONE;
         d[axis] = -1.0;
         let m = Mat3::from_diagonal(d);
-        if count_misses(pts, tris, |p| m * (p - center) + center, m, tol, MAX_MIRROR_MISSES).is_some() {
+        if count_misses_grid(pts, grid, |p| m * (p - center) + center, m, tol, MAX_MIRROR_MISSES).is_some() {
             flags |= 1u32 << axis;
         }
     }
@@ -925,7 +1049,10 @@ mod tests {
             cdf.push(acc);
         }
         let pts = sample_stratified(&tris, &cdf, acc, FINE_POINTS_PER_PART, 1);
-        compute_symmetry_flags(&pts, &tris, 0.5 * (lo + hi), hi - lo)
+        let grid = TriHashGrid::build(
+            tris.iter().map(|&(t, n, _)| ([t.v0, t.v1, t.v2], n)).collect(),
+        );
+        compute_symmetry_flags(&pts, &grid, 0.5 * (lo + hi), hi - lo)
     }
 
     #[test]

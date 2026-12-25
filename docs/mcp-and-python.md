@@ -20,9 +20,17 @@ Supports `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools
 | `release_surface` | `surface_id` | Free a cached prepared surface handle |
 | `search_surface` | `points`, `normals` | One-shot 3D surface search (`anchors`, `query`, `cell`, `pad`) |
 | `search_outline` | `polygon` | 2D polygon silhouette search (`colors`, `top`, `shortlist`, `angle_step_deg`) |
-| `check_model` | `model_path` or `parts` | Overlaps, `joints` between parts, connected `groups` (one group: everything holds together) and open connectors of an `.ldr`/`.mpd` file or a list of placed parts (`tolerance_ldu=0.35`) |
+| `score_poses` | `surface_id`, `poses` | Score an arbitrary batch of placed parts against a prepared surface without moving them (`rms`, `mean`, `max`, `near`, `covered`, `tilt`, `score`, `good`, `out`) |
+| `overlap_depths` | `candidates` | Fast batch overlap depth check of candidate placements against `fixed` parts (`depths`, `missing_parts`) |
+| `check_model` | `model_path` or `parts` | Overlaps, 18-kind `joints`, connected `groups`, `turned_axles`, and open connectors of an `.ldr`/`.mpd` file or placed parts (`tolerance_ldu=0.35`) |
+| `free_connectors` | `model_path` or `parts` | Unmated connectors whose outward insertion corridor is clear of solid plastic (`region`, `kinds`, `min_clearance_ldu`, `corridor_radius_ldu`) |
+| `check_sweep` | `model_path`/`parts`, `moving_indices`, `pivot`, `axis`, `angle_min_deg`, `angle_max_deg` | Swept-angle collision check for moving sub-assemblies (`clear`, `safe_min_deg`, `safe_max_deg`, `worst_overlap_ldu`, `hits`) |
+| `check_mobility` | `model_path` or `parts` | Infinitesimal kinematic rigidity & DOF analysis (`free_dofs`, `rigid_bodies`, `movable_parts`, `modes`) |
+| `solve_two_pins` | `local_a`, `local_b`, `frame_a`, `frame_b`, `plane_normal` | Exact 2D rigid alignment of two local pins/holes onto two frame pins/holes |
+| `solve_pin_and_link` | `local_pivot`, `local_attach`, `frame_pivot`, `frame_anchors`, `plane_normal` | Exact 2D tilted Technic pin-and-link solver over 18 standard beam & L-beam spans |
+| `solve_ball_mount` | `target_rot`, `target_pos`, `panel_anchors`, `frame_sockets` | 3-ball rigid tripod & 2-ball (+ roll sweep) tow-ball mount solver respecting the 38° socket-plate cone & solid obstacles |
 | `mirror_parts` | `parts` | The placed parts on the other side of `x = 0`, with the mirrored sister part where there is one, `null` where there is none |
-| `optimize_assembly` | `surfaces`, `parts` | Multi-part differentiable 6-DOF pose optimizer (`sockets`, `creases`, `clearances`, `config`) via Laminate `@grad` AD |
+| `optimize_assembly` | `surfaces`, `parts` | Multi-part differentiable 6-DOF pose optimizer (`sockets`, `creases`, `clearances`, `obstacles`, `config.{cover_weight, obstacle_weight}`) via Laminate `@grad` AD (requires `laminate` feature) |
 
 ### Example `search_prepared_surface` Arguments
 
@@ -154,20 +162,28 @@ with Engine("parts.atlas", backend="auto", threads=4) as eng:
     # The other side of the bike: left wedges become right wedges; None if there is no such part
     right = eng.mirror_parts(left)
 
-    # 4. Multi-part Laminate @grad pose optimization
+    # 4. v0.2 clear-mouth connectors, mounting solvers, sweep & kinematic rigidity
+    free = eng.free_connectors("assembly.ldr", kinds=["PinHole", "AxleHole"], min_clearance_ldu=16.0)
+    two_pin = eng.solve_two_pins([0, 0, 0], [80, 0, 0], [0, 0, 0], [48, 64, 0], [0, 0, 1])
+    links = eng.solve_pin_and_link([0, 0, 0], [60, 0, 0], [0, 0, 0], [[80, 0, 0]], [0, 0, 1], target_angle_deg=35.0)
+    mounts = eng.solve_ball_mount(target_rot, target_pos, panel_anchors, frame_sockets, panel_parts=panel, obstacles=chassis)
+    sweep = eng.check_sweep("assembly.ldr", moving_indices=[10, 11, 12], pivot=[0, -200, -400], axis=[0, 1, 0], angle_min_deg=-30, angle_max_deg=30)
+    mob = eng.check_mobility("assembly.ldr")  # free_dofs == 0 means structurally rigid
+
+    # 5. Multi-part Laminate @grad pose optimization (with obstacles & smooth coverage)
     opt = eng.optimize_assembly(problem_dict)
 ```
 
-`Engine` and `PreparedSurface` are guarded by an internal `threading.RLock`, enforce C-contiguous aligned `float32` buffers via `np.require(..., ["C", "A"])`, and verify `tenon_abi_version() == 2` at load time.
+`Engine` and `PreparedSurface` are guarded by an internal `threading.RLock`, enforce C-contiguous aligned `float32` buffers via `np.require(..., ["C", "A"])`, and verify `tenon_abi_version() == 3` at load time.
 
 ---
 
-## 3. C-ABI v2 Reference (`crates/tenon-ffi` -> `libtenon`)
+## 3. C-ABI v3 Reference (`crates/tenon-ffi` -> `libtenon`)
 
 All functions wrap execution in `catch_unwind` (never aborting across FFI) and record thread-local error messages retrievable via `tenon_last_error()`. Every returned `char*` must be freed with `tenon_free_string`.
 
 ```c
-uint32_t tenon_abi_version(void); // returns 2
+uint32_t tenon_abi_version(void); // returns 3
 char*    tenon_last_error(void);
 void     tenon_free_string(char* ptr);
 
@@ -194,6 +210,12 @@ char* tenon_check_model_json(const TenonEngine* handle, const char* ldr_path, fl
 char* tenon_check_parts_json(const TenonEngine* handle, const char* parts_json, float tolerance_ldu);
 char* tenon_mirror_parts_json(const TenonEngine* handle, const char* parts_json);
 char* tenon_overlap_depths_json(const TenonEngine* handle, const char* query_json, float tolerance_ldu);
+char* tenon_free_connectors_json(const TenonEngine* handle, const char* query_json);
+char* tenon_check_sweep_json(const TenonEngine* handle, const char* query_json);
+char* tenon_check_mobility_json(const TenonEngine* handle, const char* query_json);
+char* tenon_solve_two_pins_json(const char* query_json);
+char* tenon_solve_pin_and_link_json(const char* query_json);
+char* tenon_solve_ball_mount_json(const TenonEngine* handle, const char* query_json);
 char* tenon_optimize_assembly_json(const TenonEngine* handle, const char* problem_json); // feature = "laminate"
 ```
 

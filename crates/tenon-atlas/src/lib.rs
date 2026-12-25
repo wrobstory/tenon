@@ -1,4 +1,4 @@
-//! Zero-copy memory-mapped binary part atlas (`parts.atlas` v5).
+//! Zero-copy memory-mapped binary part atlas (`parts.atlas` v6).
 //!
 //! Compiles an LDraw library (+ optional Rebrickable color availability) once into a single
 //! 64-byte-aligned binary file published atomically via temp-file rename (safe against live
@@ -22,7 +22,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const ATLAS_MAGIC: [u8; 4] = *b"TNAT";
-pub const ATLAS_VERSION: u32 = 5;
+pub const ATLAS_VERSION: u32 = 6;
 pub const COARSE_POINTS_PER_PART: usize = 64;
 /// 256 is too few: on large parts the score is then off by up to 25%, and because the search keeps the
 /// best of thousands, lucky samples rise to the top.
@@ -296,14 +296,45 @@ pub struct SolidBox {
 const _: () = assert!(std::mem::size_of::<SolidBox>() == 12);
 
 impl SolidBox {
-    /// Steps per LDU; reaches +-1023 LDU.
-    const STEPS: f32 = 32.0;
+    /// Steps per LDU (0.0625 LDU resolution); reaches +-2047.9 LDU without `i16` overflow.
+    const STEPS: f32 = 16.0;
+    const MAX_Q: f32 = 32767.0;
+
+    /// Construct a quantized `SolidBox` rounded inwards, returning `None` if non-finite,
+    /// out of representable range, or empty/inverted after quantization.
+    pub fn try_new(min: Vec3, max: Vec3) -> Option<Self> {
+        if !(min.is_finite() && max.is_finite()) {
+            return None;
+        }
+        let mut qmin = [0i16; 3];
+        let mut qmax = [0i16; 3];
+        for k in 0..3 {
+            let lo = (min[k] * Self::STEPS).ceil();
+            let hi = (max[k] * Self::STEPS).floor();
+            if lo < -Self::MAX_Q || hi > Self::MAX_Q || lo >= hi {
+                return None;
+            }
+            qmin[k] = lo as i16;
+            qmax[k] = hi as i16;
+        }
+        Some(Self { min: qmin, max: qmax })
+    }
 
     pub fn new(min: Vec3, max: Vec3) -> Self {
-        Self {
-            min: (min * Self::STEPS).ceil().to_array().map(|v| v as i16),
-            max: (max * Self::STEPS).floor().to_array().map(|v| v as i16),
+        let mut qmin = [0i16; 3];
+        let mut qmax = [0i16; 3];
+        for k in 0..3 {
+            let lo = (min[k] * Self::STEPS).ceil().clamp(-Self::MAX_Q, Self::MAX_Q) as i16;
+            let hi = (max[k] * Self::STEPS).floor().clamp(-Self::MAX_Q, Self::MAX_Q) as i16;
+            qmin[k] = lo.min(hi);
+            qmax[k] = hi.max(lo);
         }
+        Self { min: qmin, max: qmax }
+    }
+
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        self.min[0] <= self.max[0] && self.min[1] <= self.max[1] && self.min[2] <= self.max[2]
     }
 
     #[inline]
@@ -433,6 +464,12 @@ impl Atlas {
                 bail!("non-UTF8 part description in record {i}");
             }
             id_index.insert(id_str.to_string(), i);
+        }
+
+        for (bi, b) in atlas.collision_boxes().iter().enumerate() {
+            if !b.is_valid() {
+                bail!("corrupt atlas: inverted solid box at index {bi}");
+            }
         }
 
         atlas.id_index = id_index;

@@ -35,7 +35,7 @@ crates/tenon-laminate/
 
 Given `K` LEGO parts with 6-DOF poses `Pose6(rx, ry, rz, tx, ty, tz)` (axis-angle radians centered on each part's local bounding-box center + world translation in LDU), `assemblyEnergy` minimizes:
 
-$$E(\theta_1, \dots, \theta_K) = E_{\text{surf}} + E_{\text{socket}} + E_{\text{crease}} + E_{\text{clear}} + E_{\text{reg}}$$
+$$E(\theta_1, \dots, \theta_K) = E_{\text{surf}} + E_{\text{socket}} + E_{\text{crease}} + E_{\text{clear}} + E_{\text{obs}} + E_{\text{cover}} + E_{\text{reg}}$$
 
 - **Smooth $SO(3)$ map (`rodriguesMat`)**: Uses exact $C^2$-smooth Taylor expansions of $\sin\theta/\theta$ and $(1-\cos\theta)/\theta^2$ for $\|\omega\|^2 < 10^{-4}$ with Laminate's fault-masking `select` and `0_adj` reverse-mode arm gating — guaranteeing finite, exact derivatives even at $\omega = (0, 0, 0)$.
 - **Surface fit ($E_{\text{surf}}$)**:
@@ -44,7 +44,9 @@ $$E(\theta_1, \dots, \theta_K) = E_{\text{surf}} + E_{\text{socket}} + E_{\text{
   - **Sign-invariant normal alignment**: $w_{\text{norm}} (1 - (\mathbf{n}_p \cdot \mathbf{n}_s)^2)$
 - **Connector / seam mating ($E_{\text{socket}}$)**: Pulls local connector points together (`||p_a - p_b||^2`) and aligns mating axes anti-parallel (`||n_a + n_b||^2`, matching Stud `-Y` ↔ AntiStud `+Y`).
 - **Crease / anchor pulls ($E_{\text{crease}}$)**: Pulls chosen local points on parts toward world-space crease or mounting targets.
-- **Soft clearance barriers ($E_{\text{clear}}$)**: Repels probe pairs when $d < d_{\min}$ via $w_{\text{cl}} \max(d_{\min} - d, 0)^2$. Setting `config.auto_clearance: true` automatically derives clearance probes from each part's atlas collision boxes.
+- **Soft inter-part clearance barriers ($E_{\text{clear}}$ & `auto_clearance`)**: Explicit `clearances` repel chosen probe pairs when $d < d_{\min}$ via $w_{\text{cl}} \max(d_{\min} - d, 0)^2$. Setting `config.auto_clearance: true` automatically feeds each part's current `PlacedSolid` into the exact half-space SDF repulsion term ($E_{\text{obs}}$) against every neighboring part in the assembly.
+- **Fixed-obstacle SDF repulsion ($E_{\text{obs}}$)**: For any stationary `problem.obstacles`, each moving part's solid-box vertices and centers are queried against the exact obstacle `PlacedSolid::signed_distance`. Whenever a probe enters within `config.obstacle_margin` LDU of a fixed obstacle, a smooth half-space barrier $w_{\text{obs}} \max(m - \mathbf{n}\cdot(\mathbf{p}_w - \mathbf{c}), 0)^2$ pushes the part smoothly out of collision.
+- **Smooth surface coverage ($E_{\text{cover}}$)**: When `config.cover_weight > 0`, stratified target surface points are paired with their nearest moving-part skin samples and minimized via $w_{\text{cov}} (1 - \exp(-d^2 / \sigma^2))$, smoothly sliding panels to maximize fairing coverage while holding sockets and obstacle clearance.
 - **Prior regularization ($E_{\text{reg}}$)**: Gentle quadratic prior (rotations scaled by 50 LDU/rad) keeping flat in-plane sliding DOFs well-conditioned.
 
 Laminate automatically synthesizes `assemblyEnergy.vjp` with deterministic segmented-reduction gather adjoints into `grad_poses: Buf[Pose6, K]` (zero atomics, bit-identical across runs).
@@ -64,7 +66,7 @@ lam check \
 
 Verified results on Apple M5:
 - **`coarseScreen`**, **`fineScore`**, **`assemblyEnergy`**: **3/3 PASS** across all 4 backends (`vm`, `c`, `c-emu`, and Apple Metal GPU).
-- **`assemblyEnergy -> assemblyEnergy.vjp` (G4 central finite-difference check across all 12 pose DOFs)**: **PASS** with `med_rel = 2.09e-11`, `max_rel = 1.44e-10` (vs. G4 thresholds `1e-5` median / `1e-4` max).
+- **`assemblyEnergy -> assemblyEnergy.vjp` (G4 central finite-difference check across all 12 pose DOFs)**: **PASS** with `med_rel = 2.36e-11`, `max_rel = 3.84e-10` (vs. G4 thresholds `1e-5` median / `1e-4` max).
 
 ---
 

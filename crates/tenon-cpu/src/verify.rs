@@ -61,9 +61,9 @@ pub struct ModelCheckReport {
     pub elapsed_ms: f64,
     pub collisions: Vec<CollisionPair>,
     pub open_sockets: Vec<WorldConnector>,
-    /// Pairs of parts held together by at least one stud, pin, axle, bar in a clip or hole, tow ball or
-    /// click hinge. Not recognized: brick and plate hinges, big ball joints, chain links, tyres on
-    /// their rims and gears that only mesh.
+    /// Pairs of parts held together by at least one physical connector joint:
+    /// studs/anti-studs, pins, axles, bars/clips, tow balls (8 LDU), large ball joints (12.8 / 22.9 LDU),
+    /// click & finger/tilt hinges, meshing gears, chain links & sprockets, and tyres on rims.
     #[serde(default)]
     pub joints: Vec<(usize, usize)>,
     /// Axles that cannot be in their axle hole the way they are turned. They count as `joints`, and the
@@ -76,10 +76,10 @@ pub struct ModelCheckReport {
     pub groups: Vec<Vec<usize>>,
 }
 
-/// A placed part with its solid boxes, in world space for overlaps and in part coordinates for studs.
+/// A placed part with its solid boxes, borrowing `PlacedSolid` (zero box-vector cloning!).
 struct PlacedBoxes<'a> {
     index: usize,
-    solid: PlacedSolid,
+    solid: &'a PlacedSolid,
     rot: Mat3,
     pos: Vec3,
     boxes: &'a [SolidBox],
@@ -140,34 +140,56 @@ pub fn overlap_depths(
 /// An axle can turn a few degrees in its hole, and models are not drawn to the last degree.
 const MAX_AXLE_TURN: f32 = 10.0;
 
-struct InternalConnector {
-    part_index: usize,
-    kind: ConnectorKind,
-    pos: Vec3,
-    axis: Vec3,
-    half_len: f32,
-    arm: Vec3,
-    mated: bool,
+pub(crate) struct InternalConnector {
+    pub(crate) part_index: usize,
+    pub(crate) kind: ConnectorKind,
+    pub(crate) pos: Vec3,
+    pub(crate) axis: Vec3,
+    pub(crate) half_len: f32,
+    pub(crate) arm: Vec3,
+    pub(crate) mated: bool,
 }
 
-/// Check a placed LEGO model for static overlaps (with `tolerance_ldu` shrink for LEGO clutch)
-/// and classify directional 1:1 mated vs open clean-room connectors.
-pub fn check_model(atlas: &Atlas, model: &[PlacedPart], tolerance_ldu: f32) -> ModelCheckReport {
-    let t0 = Instant::now();
+/// Detailed kinematic joint contact produced during connector mating (shared with `kinematics`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct KinematicJoint {
+    pub(crate) part_a: usize,
+    pub(crate) part_b: usize,
+    pub(crate) kind_a: ConnectorKind,
+    pub(crate) kind_b: ConnectorKind,
+    pub(crate) pos: Vec3,
+    pub(crate) axis: Vec3,
+}
 
+pub(crate) struct ModelAnalysis {
+    pub(crate) solids: Vec<Option<PlacedSolid>>,
+    pub(crate) conns: Vec<InternalConnector>,
+    pub(crate) kin_joints: Vec<KinematicJoint>,
+    pub(crate) collisions: Vec<CollisionPair>,
+    pub(crate) turned_axles: Vec<TurnedAxle>,
+    pub(crate) missing: Vec<String>,
+}
+
+/// Shared analysis pass used by `check_model`, `free_connectors`, and `check_mobility`.
+pub(crate) fn analyze_model(
+    atlas: &Atlas,
+    model: &[PlacedPart],
+    tolerance_ldu: f32,
+    compute_collisions: bool,
+) -> ModelAnalysis {
     let mut placed_boxes: Vec<PlacedBoxes> = Vec::with_capacity(model.len());
     let mut conns: Vec<InternalConnector> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
 
     // Large curved parts have tens of thousands of boxes
-    let solids: Vec<Option<PlacedSolid>> = model
+    let solids_opt: Vec<Option<PlacedSolid>> = model
         .par_iter()
         .map(|p| {
             let boxes = atlas.part_boxes(atlas.part_index(&p.part_id)?);
             PlacedSolid::new(boxes, row_major_to_mat3(p.rot), Vec3::from_array(p.pos), tolerance_ldu)
         })
         .collect();
-    for ((pi, placed), solid) in model.iter().enumerate().zip(solids) {
+    for ((pi, placed), solid) in model.iter().enumerate().zip(solids_opt.iter()) {
         let rot = row_major_to_mat3(placed.rot);
         let pos = Vec3::from_array(placed.pos);
         let Some(aidx) = atlas.part_index(&placed.part_id) else {
@@ -214,47 +236,54 @@ pub fn check_model(atlas: &Atlas, model: &[PlacedPart], tolerance_ldu: f32) -> M
             if b.solid.min.x > a.solid.max.x {
                 break;
             }
-            if a.solid.may_touch(&b.solid, 0.0) {
+            if a.solid.may_touch(b.solid, 0.0) {
                 near.push((i, j));
             }
         }
     }
-    let mut collisions: Vec<CollisionPair> = near
-        .par_iter()
-        .filter_map(|&(i, j)| {
-            let (mut a, mut b) = (&placed_boxes[i], &placed_boxes[j]);
-            if a.index > b.index {
-                std::mem::swap(&mut a, &mut b);
-            }
-            let depth = a.solid.overlap(Vec3::ZERO, &b.solid, f32::INFINITY);
-            (depth > 0.0).then(|| CollisionPair {
-                idx_a: a.index,
-                part_a: model[a.index].part_id.clone(),
-                idx_b: b.index,
-                part_b: model[b.index].part_id.clone(),
-                min_overlap_ldu: depth,
+    let mut collisions: Vec<CollisionPair> = if compute_collisions {
+        let mut cols: Vec<CollisionPair> = near
+            .par_iter()
+            .filter_map(|&(i, j)| {
+                let (mut a, mut b) = (&placed_boxes[i], &placed_boxes[j]);
+                if a.index > b.index {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                let depth = a.solid.overlap(Vec3::ZERO, b.solid, f32::INFINITY);
+                (depth > 0.0).then(|| CollisionPair {
+                    idx_a: a.index,
+                    part_a: model[a.index].part_id.clone(),
+                    idx_b: b.index,
+                    part_b: model[b.index].part_id.clone(),
+                    min_overlap_ldu: depth,
+                })
             })
-        })
-        .collect();
-    collisions.sort_unstable_by_key(|c| (c.idx_a, c.idx_b));
+            .collect();
+        cols.sort_unstable_by_key(|c| (c.idx_a, c.idx_b));
+        cols
+    } else {
+        Vec::new()
+    };
 
     // Spatial-hash 1:1 directional connector mating (8-LDU buckets)
     let ccell = 8.0f32;
     let inv_ccell = 1.0 / ccell;
     let mut cgrid: FxHashMap<(i32, i32, i32), Vec<usize>> = FxHashMap::default();
     for (i, c) in conns.iter().enumerate() {
-        let key = (
-            (c.pos.x * inv_ccell).floor() as i32,
-            (c.pos.y * inv_ccell).floor() as i32,
-            (c.pos.z * inv_ccell).floor() as i32,
-        );
-        cgrid.entry(key).or_default().push(i);
+        if matches!(c.kind, ConnectorKind::Stud | ConnectorKind::AntiStud) {
+            let key = (
+                (c.pos.x * inv_ccell).floor() as i32,
+                (c.pos.y * inv_ccell).floor() as i32,
+                (c.pos.z * inv_ccell).floor() as i32,
+            );
+            cgrid.entry(key).or_default().push(i);
+        }
     }
 
-    let mut joints: Vec<(usize, usize)> = Vec::new();
+    let mut kin_joints: Vec<KinematicJoint> = Vec::new();
     let n_conns = conns.len();
     for i in 0..n_conns {
-        if conns[i].mated {
+        if conns[i].mated || !matches!(conns[i].kind, ConnectorKind::Stud | ConnectorKind::AntiStud) {
             continue;
         }
         let pi = conns[i].pos;
@@ -279,7 +308,6 @@ pub fn check_model(atlas: &Atlas, model: &[PlacedPart], tolerance_ldu: f32) -> M
                         if !connectors_mate_physically(ki, ai, conns[j].kind, conns[j].axis) {
                             continue;
                         }
-                        // Separate axial and radial tolerances (2.5 LDU lateral, 5.0 LDU axial)
                         let dv = conns[j].pos - pi;
                         let axial = dv.dot(ai).abs();
                         let radial2 = (dv.length_squared() - axial * axial).max(0.0);
@@ -297,35 +325,145 @@ pub fn check_model(atlas: &Atlas, model: &[PlacedPart], tolerance_ldu: f32) -> M
         if let Some((_, j)) = best_j {
             conns[i].mated = true;
             conns[j].mated = true;
-            joints.push((conns[i].part_index, conns[j].part_index));
+            let mid = 0.5 * (conns[i].pos + conns[j].pos);
+            kin_joints.push(KinematicJoint {
+                part_a: conns[i].part_index,
+                part_b: conns[j].part_index,
+                kind_a: conns[i].kind,
+                kind_b: conns[j].kind,
+                pos: mid,
+                axis: conns[i].axis,
+            });
         }
     }
 
-    // Pins, axles and bars go through any number of holes. Every shaft against every hole:
-    // ponytail: quadratic, fine for 5,000 parts; use a grid if models get much bigger
-    use ConnectorKind::{Axle, AxleHole, Ball, BallSocket, Bar, BarHole, Hinge, Pin, PinHole, Stud};
-    let of = |wanted: &dyn Fn(ConnectorKind) -> bool| -> Vec<usize> {
-        (0..n_conns).filter(|&i| wanted(conns[i].kind)).collect()
+    // Spatial-hash multi-way segment & rotational connector matching (pins, axles, bars, balls,
+    // big balls, hinges, chains, gears, and tyres on rims).
+    use ConnectorKind::{
+        Axle, AxleHole, Ball, BallLarge, BallLargeSocket, BallSocket, Bar, BarHole, ChainPin,
+        ChainSocket, Gear, Hinge, Pin, PinHole, Stud, Tyre, WheelRim,
     };
-    let holes = of(&|k| matches!(k, AxleHole | PinHole));
-    let bar_holes = of(&|k| matches!(k, BarHole | Stud | AxleHole));
-    let sockets = of(&|k| k == BallSocket);
-    let hinges = of(&|k| k == Hinge);
-    let fits: Vec<(usize, usize)> = of(&|k| matches!(k, Pin | Axle | Stud | Bar | Ball | Hinge))
-        .par_iter()
-        .flat_map_iter(|&i| {
-            let conns = &conns;
-            let (partners, fit): (&[usize], fn(&InternalConnector, &InternalConnector) -> bool) =
-                match conns[i].kind {
-                    Bar => (&bar_holes, shaft_in_hole),
-                    Ball => (&sockets, ball_in_socket),
-                    Hinge => (&hinges, hinge_halves_meet),
-                    _ => (&holes, shaft_in_hole),
-                };
-            partners.iter().copied().filter(move |&j| fit(&conns[i], &conns[j])).map(move |j| (i, j))
+    const SCELL: f32 = 24.0;
+    let inv_scell = 1.0 / SCELL;
+    let conn_bounds = |c: &InternalConnector| -> ([i32; 3], [i32; 3]) {
+        let (center, ext) = match c.kind {
+            Stud => (c.pos + 2.0 * c.axis, Vec3::splat(4.5)),
+            Gear => {
+                let r = c.arm.length().max(10.0) + 12.0;
+                (c.pos, Vec3::splat(r))
+            }
+            WheelRim | Tyre => {
+                let e = c.axis.abs() * (c.half_len + 4.0) + Vec3::splat(5.0);
+                (c.pos, e)
+            }
+            _ => (c.pos, c.axis.abs() * c.half_len + Vec3::splat(3.5)),
+        };
+        let lo = ((center - ext) * inv_scell).floor().to_array().map(|v| v as i32);
+        let hi = ((center + ext) * inv_scell).floor().to_array().map(|v| v as i32);
+        (lo, hi)
+    };
+    let mut part_has_chain_socket = vec![false; model.len()];
+    for c in &conns {
+        if c.kind == ChainSocket {
+            part_has_chain_socket[c.part_index] = true;
+        }
+    }
+    let mut seg_grid: FxHashMap<(i32, i32, i32), Vec<usize>> = FxHashMap::default();
+    for (j, c) in conns.iter().enumerate() {
+        if matches!(
+            c.kind,
+            AxleHole
+                | PinHole
+                | BarHole
+                | Stud
+                | BallSocket
+                | BallLargeSocket
+                | Hinge
+                | ChainSocket
+                | Gear
+                | Tyre
+        ) {
+            let (lo, hi) = conn_bounds(c);
+            for x in lo[0]..=hi[0] {
+                for y in lo[1]..=hi[1] {
+                    for z in lo[2]..=hi[2] {
+                        seg_grid.entry((x, y, z)).or_default().push(j);
+                    }
+                }
+            }
+        }
+    }
+    let queries: Vec<usize> = (0..n_conns)
+        .filter(|&i| {
+            matches!(
+                conns[i].kind,
+                Pin | Axle | Stud | Bar | Ball | BallLarge | Hinge | ChainPin | Gear | WheelRim
+            )
         })
         .collect();
-    // The axle holes on each axle. By part, because a stop or a pin can split its cross in two
+    let fits: Vec<(usize, usize)> = queries
+        .par_iter()
+        .flat_map_iter(|&i| {
+            let c = &conns[i];
+            let (lo, hi) = conn_bounds(c);
+            let mut seen: Vec<usize> = Vec::new();
+            let mut matched: Vec<(usize, usize)> = Vec::new();
+            for x in lo[0]..=hi[0] {
+                for y in lo[1]..=hi[1] {
+                    for z in lo[2]..=hi[2] {
+                        let Some(bucket) = seg_grid.get(&(x, y, z)) else { continue };
+                        for &j in bucket {
+                            if j == i || conns[j].part_index == c.part_index {
+                                continue;
+                            }
+                            let ok = match (c.kind, conns[j].kind) {
+                                (Bar, BarHole | Stud | AxleHole) => shaft_in_hole(c, &conns[j]),
+                                (Pin | Axle | Stud, AxleHole | PinHole) => shaft_in_hole(c, &conns[j]),
+                                (Ball, BallSocket) => ball_in_socket(c, &conns[j]),
+                                (BallLarge, BallLargeSocket) => ball_large_in_socket(c, &conns[j]),
+                                (Hinge, Hinge) => j > i && hinge_halves_meet(c, &conns[j]),
+                                (ChainPin, ChainSocket) => chain_pin_in_socket(c, &conns[j]),
+                                (ChainPin, Gear) => {
+                                    part_has_chain_socket[c.part_index]
+                                        && chain_on_gear(c, &conns[j])
+                                }
+                                (Gear, Gear) => j > i && gears_mesh(c, &conns[j]),
+                                (WheelRim, Tyre) => tyre_on_rim(c, &conns[j]),
+                                _ => false,
+                            };
+                            if ok && !seen.contains(&j) {
+                                seen.push(j);
+                                matched.push((i, j));
+                            }
+                        }
+                    }
+                }
+            }
+            matched
+        })
+        .collect();
+    let mut tooth_mesh_pairs: rustc_hash::FxHashSet<(usize, usize)> = Default::default();
+    let mut chain_snap_pairs: rustc_hash::FxHashSet<(usize, usize)> = Default::default();
+    for &(i, j) in &fits {
+        let a = conns[i].part_index.min(conns[j].part_index);
+        let b = conns[i].part_index.max(conns[j].part_index);
+        match (conns[i].kind, conns[j].kind) {
+            (ChainPin, Gear) | (Gear, Gear) => {
+                tooth_mesh_pairs.insert((a, b));
+            }
+            (ChainPin, ChainSocket) => {
+                chain_snap_pairs.insert((a, b));
+            }
+            _ => {}
+        }
+    }
+    if compute_collisions && (!tooth_mesh_pairs.is_empty() || !chain_snap_pairs.is_empty()) {
+        collisions.retain(|c| {
+            let pair = (c.idx_a, c.idx_b);
+            !(tooth_mesh_pairs.contains(&pair) && c.min_overlap_ldu <= 2.5)
+                && !(chain_snap_pairs.contains(&pair) && c.min_overlap_ldu <= 1.0)
+        });
+    }
     let mut on_axle: FxHashMap<usize, Vec<(usize, usize)>> = FxHashMap::default();
     for &(i, j) in &fits {
         if (conns[i].kind, conns[j].kind) == (Axle, AxleHole) {
@@ -339,44 +477,135 @@ pub fn check_model(atlas: &Atlas, model: &[PlacedPart], tolerance_ldu: f32) -> M
             let (axle, hole) = (conns[i].part_index, conns[j].part_index);
             let holes: Vec<Vec3> = on_axle[&axle]
                 .iter()
-                .filter(|(k, _)| conns[*k].axis.dot(conns[i].axis).abs() > 0.95)
+                .filter(|(k, _)| {
+                    if conns[*k].axis.dot(conns[i].axis).abs() <= 0.95 {
+                        return false;
+                    }
+                    let d = conns[*k].pos - conns[i].pos;
+                    let along = d.dot(conns[i].axis);
+                    (d - along * conns[i].axis).length_squared() <= 2.25
+                })
                 .map(|&(_, h)| conns[h].arm)
                 .collect();
             let holes_apart = holes
                 .iter()
                 .flat_map(|a| holes.iter().map(|b| cross_angle(*a, *b)))
                 .fold(0.0, f32::max);
-            // An axle drawn halfway between two holes that disagree is only half as far off
             if degrees > if holes_apart > MAX_AXLE_TURN { 0.5 * MAX_AXLE_TURN } else { MAX_AXLE_TURN } {
                 turned_axles.push(TurnedAxle { axle, hole, degrees, holes_apart });
             }
         }
         conns[i].mated = true;
         conns[j].mated = true;
-        joints.push((conns[i].part_index, conns[j].part_index));
+        // Contact anchor for kinematics: midpoint of shared overlap segment for shafts/holes,
+        // pitch contact point for meshing gears, else center of the connector.
+        let contact_pos = match (conns[i].kind, conns[j].kind) {
+            (Gear, Gear) => {
+                let ra = conns[i].arm.length();
+                let rb = conns[j].arm.length();
+                let sum = (ra + rb).max(1.0);
+                conns[i].pos.lerp(conns[j].pos, ra / sum)
+            }
+            (Pin | Axle | Bar, PinHole | AxleHole | BarHole) => {
+                let axis = conns[i].axis;
+                let d = (conns[j].pos - conns[i].pos).dot(axis);
+                let lo = (-conns[i].half_len).max(d - conns[j].half_len);
+                let hi = conns[i].half_len.min(d + conns[j].half_len);
+                conns[i].pos + axis * (0.5 * (lo + hi))
+            }
+            (Ball | BallLarge, _) => conns[i].pos,
+            _ => 0.5 * (conns[i].pos + conns[j].pos),
+        };
+        let contact_axis = match (conns[i].kind, conns[j].kind) {
+            (Gear, Gear) => {
+                // Tangent direction at gear pitch mesh
+                let d = conns[j].pos - conns[i].pos;
+                let rad = (d - d.dot(conns[i].axis) * conns[i].axis).normalize_or_zero();
+                conns[i].axis.cross(rad).normalize_or_zero()
+            }
+            (ChainPin, Gear) => {
+                let d = conns[i].pos - conns[j].pos;
+                let rad = (d - d.dot(conns[j].axis) * conns[j].axis).normalize_or_zero();
+                conns[j].axis.cross(rad).normalize_or_zero()
+            }
+            _ => conns[i].axis,
+        };
+        kin_joints.push(KinematicJoint {
+            part_a: conns[i].part_index,
+            part_b: conns[j].part_index,
+            kind_a: conns[i].kind,
+            kind_b: conns[j].kind,
+            pos: contact_pos,
+            axis: contact_axis,
+        });
     }
+
     // Tiles, slopes and small plates have no tubes to infer anti-studs from: look at the solid
-    // around each stud that is still open
+    // around each stud that is still open (with fast AABB prefilter and 1:1 mated guard).
     let mut open_studs: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
     for (i, c) in conns.iter().enumerate() {
         if c.kind == Stud && !c.mated {
             open_studs.entry(c.part_index).or_default().push(i);
         }
     }
-    for &(i, j) in &near {
-        for (a, b) in [(i, j), (j, i)] {
-            let (a, b) = (&placed_boxes[a], &placed_boxes[b]);
-            for &s in open_studs.get(&a.index).into_iter().flatten() {
-                if stud_under_part(&conns[s], b) {
-                    conns[s].mated = true;
-                    joints.push((a.index, b.index));
+    let stud_hits: Vec<(usize, usize, usize)> = near
+        .par_iter()
+        .flat_map_iter(|&(i, j)| {
+            let mut found = Vec::new();
+            for (ia, ib) in [(i, j), (j, i)] {
+                let (a, b) = (&placed_boxes[ia], &placed_boxes[ib]);
+                let Some(studs) = open_studs.get(&a.index) else {
+                    continue;
+                };
+                let bmin = b.solid.min - Vec3::splat(7.5);
+                let bmax = b.solid.max + Vec3::splat(7.5);
+                for &s in studs {
+                    let sp = conns[s].pos;
+                    if sp.cmpge(bmin).all() && sp.cmple(bmax).all() && stud_under_part(&conns[s], b) {
+                        found.push((s, a.index, b.index));
+                    }
                 }
             }
+            found
+        })
+        .collect();
+    for (s, part_a, part_b) in stud_hits {
+        if conns[s].mated {
+            continue;
         }
+        conns[s].mated = true;
+        kin_joints.push(KinematicJoint {
+            part_a,
+            part_b,
+            kind_a: Stud,
+            kind_b: ConnectorKind::AntiStud,
+            pos: conns[s].pos,
+            axis: conns[s].axis,
+        });
     }
-    for (a, b) in &mut joints {
-        (*a, *b) = ((*a).min(*b), (*a).max(*b));
+    drop(placed_boxes);
+
+    ModelAnalysis {
+        solids: solids_opt,
+        conns,
+        kin_joints,
+        collisions,
+        turned_axles,
+        missing,
     }
+}
+
+/// Check a placed LEGO model for static overlaps (with `tolerance_ldu` shrink for LEGO clutch)
+/// and classify directional 1:1 mated vs open clean-room connectors.
+pub fn check_model(atlas: &Atlas, model: &[PlacedPart], tolerance_ldu: f32) -> ModelCheckReport {
+    let t0 = Instant::now();
+    let mut analysis = analyze_model(atlas, model, tolerance_ldu, true);
+
+    let mut joints: Vec<(usize, usize)> = analysis
+        .kin_joints
+        .iter()
+        .map(|kj| (kj.part_a.min(kj.part_b), kj.part_a.max(kj.part_b)))
+        .collect();
     joints.sort_unstable();
     joints.dedup();
     let groups = connected_groups(
@@ -384,8 +613,9 @@ pub fn check_model(atlas: &Atlas, model: &[PlacedPart], tolerance_ldu: f32) -> M
         &joints,
     );
 
-    let mated_connectors = conns.iter().filter(|c| c.mated).count();
-    let open_sockets: Vec<WorldConnector> = conns
+    let mated_connectors = analysis.conns.iter().filter(|c| c.mated).count();
+    let open_sockets: Vec<WorldConnector> = analysis
+        .conns
         .into_iter()
         .filter(|c| !c.mated)
         .map(|c| WorldConnector {
@@ -400,22 +630,22 @@ pub fn check_model(atlas: &Atlas, model: &[PlacedPart], tolerance_ldu: f32) -> M
         .collect();
     let open_connectors = open_sockets.len();
 
-    let missing_from_atlas = missing.len();
-    missing.sort_unstable();
-    missing.dedup();
+    let missing_from_atlas = analysis.missing.len();
+    analysis.missing.sort_unstable();
+    analysis.missing.dedup();
 
     ModelCheckReport {
         parts_checked: model.len() - missing_from_atlas,
         missing_from_atlas,
-        missing_parts: missing,
-        collision_count: collisions.len(),
+        missing_parts: analysis.missing,
+        collision_count: analysis.collisions.len(),
         mated_connectors,
         open_connectors,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-        collisions,
+        collisions: analysis.collisions,
         open_sockets,
         joints,
-        turned_axles,
+        turned_axles: analysis.turned_axles,
         groups,
     }
 }
@@ -499,27 +729,120 @@ fn ball_in_socket(ball: &InternalConnector, socket: &InternalConnector) -> bool 
         && (d - along * socket.axis).length_squared() <= 1.5 * 1.5
 }
 
-/// The two halves of a click hinge share their center and their axis.
+/// The two halves of a click or finger hinge share their center and their axis.
 fn hinge_halves_meet(a: &InternalConnector, b: &InternalConnector) -> bool {
     a.part_index != b.part_index
         && a.pos.distance_squared(b.pos) <= 1.5 * 1.5
         && a.axis.dot(b.axis).abs() > 0.99
 }
 
-/// The stud points into the part from below, and what is solid close enough to grip it starts at the
-/// height of the stud's plate. The lowest point of the whole part does not count: many curved slopes
-/// have a step underneath.
+/// Large Technic / Constraction / Unimog ball in a matching-radius socket.
+fn ball_large_in_socket(ball: &InternalConnector, socket: &InternalConnector) -> bool {
+    if ball.part_index == socket.part_index {
+        return false;
+    }
+    let rb = ball.arm.length();
+    let rs = socket.arm.length();
+    let rad_ok = rb < 0.1 || rs < 0.1 || (rb - rs).abs() <= 2.0;
+    rad_ok && ball.pos.distance_squared(socket.pos) <= 2.25 * 2.25
+}
+
+/// Technic chain link rear pin snapped into the front clip of the next link.
+fn chain_pin_in_socket(pin: &InternalConnector, sock: &InternalConnector) -> bool {
+    if pin.part_index == sock.part_index || pin.axis.dot(sock.axis).abs() < 0.97 {
+        return false;
+    }
+    let d = sock.pos - pin.pos;
+    let along = d.dot(pin.axis);
+    let shared = (pin.half_len + sock.half_len - along.abs())
+        .min(2.0 * pin.half_len)
+        .min(2.0 * sock.half_len);
+    shared >= 1.5 && (d - along * pin.axis).length_squared() <= 1.5 * 1.5
+}
+
+/// A chain link seated on a gear/sprocket pitch circle.
+fn chain_on_gear(pin: &InternalConnector, gear: &InternalConnector) -> bool {
+    if pin.part_index == gear.part_index || pin.axis.dot(gear.axis).abs() < 0.95 {
+        return false;
+    }
+    let pitch_r = gear.arm.length();
+    if pitch_r < 5.0 {
+        return false;
+    }
+    let d = pin.pos - gear.pos;
+    let along = d.dot(gear.axis).abs();
+    let radial = (d - d.dot(gear.axis) * gear.axis).length();
+    along <= gear.half_len + 4.5 && (radial - pitch_r).abs() <= 4.0
+}
+
+/// Two gears meshing either in parallel (spur) or orthogonally (bevel).
+fn gears_mesh(a: &InternalConnector, b: &InternalConnector) -> bool {
+    if a.part_index == b.part_index {
+        return false;
+    }
+    let ra = a.arm.length();
+    let rb = b.arm.length();
+    if ra < 5.0 || rb < 5.0 {
+        return false;
+    }
+    let cos = a.axis.dot(b.axis).abs();
+    let d = b.pos - a.pos;
+    if cos > 0.97 {
+        let along = d.dot(a.axis).abs();
+        let radial = (d - d.dot(a.axis) * a.axis).length();
+        along <= a.half_len + b.half_len + 3.0 && (radial - (ra + rb)).abs() <= 1.8
+    } else if cos < 0.15 {
+        // 90-degree bevel gear mesh: axes intersect near (ra, rb) offset from centers
+        let ta = d.dot(a.axis);
+        let tb = -d.dot(b.axis);
+        let pa = a.pos + a.axis * ta;
+        let pb = b.pos + b.axis * tb;
+        pa.distance_squared(pb) <= 2.5 * 2.5
+            && (ta.abs() - rb).abs() <= 4.0
+            && (tb.abs() - ra).abs() <= 4.0
+    } else {
+        false
+    }
+}
+
+/// Coaxial tyre seated on a compatible wheel rim.
+fn tyre_on_rim(rim: &InternalConnector, tyre: &InternalConnector) -> bool {
+    if rim.part_index == tyre.part_index || rim.axis.dot(tyre.axis).abs() < 0.98 {
+        return false;
+    }
+    let r_rim = rim.arm.length();
+    let r_tyre = tyre.arm.length();
+    let d = tyre.pos - rim.pos;
+    let along = d.dot(rim.axis).abs();
+    let radial2 = (d - d.dot(rim.axis) * rim.axis).length_squared();
+    radial2 <= 2.5 * 2.5
+        && along <= rim.half_len + tyre.half_len + 2.0
+        && r_tyre <= r_rim + 4.0
+        && r_tyre >= 0.40 * r_rim
+}
+
+/// The stud points into the part from below, and solid plastic around it starts at the height of
+/// the stud's plate (restricted to the stud's vertical clutch window so adjacent lower lips on
+/// stepped slopes/overhangs do not mask the stepped underside).
 fn stud_under_part(stud: &InternalConnector, part: &PlacedBoxes) -> bool {
     let to_part = part.rot.transpose();
     if (to_part * stud.axis).y > -0.96 {
         return false;
     }
     let p = to_part * (stud.pos - part.pos);
-    let around = part.boxes.iter().filter(|b| {
+    let mut has_grip = false;
+    for b in part.boxes {
         let (lo, hi) = (b.min(), b.max());
         let (dx, dz) = (p.x.clamp(lo.x, hi.x) - p.x, p.z.clamp(lo.z, hi.z) - p.z);
-        dx * dx + dz * dz < 7.0 * 7.0
-    });
-    let bottom = around.map(|b| b.max().y).fold(f32::NEG_INFINITY, f32::max);
-    (p.y - bottom).abs() < 0.6
+        let r2 = dx * dx + dz * dz;
+        // If solid plastic passes straight down through the stud's core below the clutch plane,
+        // the stud is embedded rather than seated under a stepped underside.
+        if r2 < 4.5 * 4.5 && lo.y < p.y + 0.6 && hi.y > p.y + 0.6 {
+            return false;
+        }
+        if r2 < 7.0 * 7.0 && lo.y < p.y - 0.5 && (p.y - hi.y).abs() < 0.6 {
+            has_grip = true;
+        }
+    }
+    has_grip
 }

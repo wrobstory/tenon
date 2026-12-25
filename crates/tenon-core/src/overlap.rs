@@ -31,6 +31,7 @@ impl WorldBox {
 }
 
 /// The solid boxes of one placed part, in world space.
+#[derive(Clone)]
 pub struct PlacedSolid {
     pub min: Vec3,
     pub max: Vec3,
@@ -41,15 +42,110 @@ pub struct PlacedSolid {
 impl PlacedSolid {
     /// `None` if the part has no solid volume.
     pub fn new(boxes: &[SolidBox], rot: Mat3, pos: Vec3, shrink: f32) -> Option<Self> {
-        let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-        for b in boxes {
-            lo = lo.min(b.min());
-            hi = hi.max(b.max());
+        let boxes: Vec<WorldBox> = boxes
+            .iter()
+            .filter_map(|b| WorldBox::new(b.min(), b.max(), rot, pos, shrink))
+            .collect();
+        if boxes.is_empty() {
+            return None;
         }
-        let outer = WorldBox::new(lo, hi, rot, pos, shrink)?;
-        let boxes =
-            boxes.iter().filter_map(|b| WorldBox::new(b.min(), b.max(), rot, pos, shrink)).collect();
-        Some(Self { min: outer.aabb_min, max: outer.aabb_max, rot, boxes })
+        // Compute outer AABB as the exact union of constructed `WorldBox`es so thin edge flanges
+        // clamped to `half >= 0.05` are never clipped by an over-shrunk part-level AABB.
+        let (mut min, mut max) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+        for b in &boxes {
+            min = min.min(b.aabb_min);
+            max = max.max(b.aabb_max);
+        }
+        Some(Self { min, max, rot, boxes })
+    }
+
+    /// Rotate this solid around `pivot` by `delta_rot` without rebuilding from `SolidBox`es.
+    pub fn rotated_around(&self, delta_rot: Mat3, pivot: Vec3) -> Self {
+        let new_rot = delta_rot * self.rot;
+        let rx = new_rot.x_axis.abs();
+        let ry = new_rot.y_axis.abs();
+        let rz = new_rot.z_axis.abs();
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        let mut out = Vec::with_capacity(self.boxes.len());
+        for b in &self.boxes {
+            let center = pivot + delta_rot * (b.center - pivot);
+            let ext = rx * b.half.x + ry * b.half.y + rz * b.half.z;
+            let aabb_min = center - ext;
+            let aabb_max = center + ext;
+            min = min.min(aabb_min);
+            max = max.max(aabb_max);
+            out.push(WorldBox { center, half: b.half, aabb_min, aabb_max });
+        }
+        Self { min, max, rot: new_rot, boxes: out }
+    }
+
+    /// True if a capsule/cylinder of `radius` around segment `p0..p1` intersects any solid box.
+    pub fn segment_hits(&self, p0: Vec3, p1: Vec3, radius: f32) -> bool {
+        let r_vec = Vec3::splat(radius);
+        let seg_min = p0.min(p1) - r_vec;
+        let seg_max = p0.max(p1) + r_vec;
+        if !aabb_overlap(self.min, self.max, seg_min, seg_max) {
+            return false;
+        }
+        let to_local = self.rot.transpose();
+        for b in &self.boxes {
+            if !aabb_overlap(b.aabb_min, b.aabb_max, seg_min, seg_max) {
+                continue;
+            }
+            let a = to_local * (p0 - b.center);
+            let c = to_local * (p1 - b.center);
+            let half = b.half + r_vec;
+            if segment_hits_aabb(a, c, -half, half) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Signed distance (negative inside) and outward unit normal from world point `p`
+    /// to the union of un-shrunk solid boxes (used by Laminate fixed-obstacle SDF repulsion).
+    /// Inflates box half-extents back by `DEFAULT_TOLERANCE_LDU` so internal box-tiling seams
+    /// inside a single solid part do not read as exterior crevices.
+    pub fn signed_distance(&self, p: Vec3) -> (f32, Vec3) {
+        let to_local = self.rot.transpose();
+        let mut best_sd = f32::INFINITY;
+        let mut best_n = Vec3::Y;
+        let pad = Vec3::splat(DEFAULT_TOLERANCE_LDU);
+        for b in &self.boxes {
+            // Skip box if its padded AABB cannot beat current positive best_sd
+            if best_sd > 0.0 {
+                let d_aabb2 = (p - p.clamp(b.aabb_min - pad, b.aabb_max + pad)).length_squared();
+                if d_aabb2 >= best_sd * best_sd {
+                    continue;
+                }
+            }
+            let lp = to_local * (p - b.center);
+            let q = lp.abs() - (b.half + pad);
+            let outside = q.max(Vec3::ZERO);
+            let out_len = outside.length();
+            let (sd, ln) = if out_len > 1e-6 {
+                let n = (outside / out_len) * lp.signum();
+                (out_len, n)
+            } else {
+                // Inside (or on surface): pick axis with shallowest penetration (max q[k] <= 0)
+                let (k, sd) = if q.x >= q.y && q.x >= q.z {
+                    (0, q.x)
+                } else if q.y >= q.z {
+                    (1, q.y)
+                } else {
+                    (2, q.z)
+                };
+                let mut n = Vec3::ZERO;
+                n[k] = if lp[k] >= 0.0 { 1.0 } else { -1.0 };
+                (sd, n)
+            };
+            if sd < best_sd {
+                best_sd = sd;
+                best_n = (self.rot * ln).normalize_or_zero();
+            }
+        }
+        (best_sd, best_n)
     }
 
     /// Do the bounding boxes come within `margin` of each other?
@@ -73,13 +169,27 @@ impl PlacedSolid {
         );
         // From here on `other` is moved by -by instead
         let (lo, hi) = ((other.min - by).max(self.min), (other.max - by).min(self.max));
-        let a = self.boxes.iter().filter(|a| aabb_overlap(a.aabb_min, a.aabb_max, lo, hi)).collect();
-        let b = other
-            .boxes
-            .iter()
-            .filter(|b| aabb_overlap(b.aabb_min - by, b.aabb_max - by, lo, hi))
-            .collect();
-        let pair = |a: &WorldBox, b: &WorldBox| {
+        let mut scratch_a: Vec<u32> = Vec::with_capacity(self.boxes.len().min(64));
+        for (i, a) in self.boxes.iter().enumerate() {
+            if aabb_overlap(a.aabb_min, a.aabb_max, lo, hi) {
+                scratch_a.push(i as u32);
+            }
+        }
+        if scratch_a.is_empty() {
+            return 0.0;
+        }
+        let mut scratch_b: Vec<u32> = Vec::with_capacity(other.boxes.len().min(64));
+        for (i, b) in other.boxes.iter().enumerate() {
+            if aabb_overlap(b.aabb_min - by, b.aabb_max - by, lo, hi) {
+                scratch_b.push(i as u32);
+            }
+        }
+        if scratch_b.is_empty() {
+            return 0.0;
+        }
+        let pair = |ai: u32, bi: u32| {
+            let a = &self.boxes[ai as usize];
+            let b = &other.boxes[bi as usize];
             if !aabb_overlap(a.aabb_min, a.aabb_max, b.aabb_min - by, b.aabb_max - by) {
                 return 0.0;
             }
@@ -87,57 +197,175 @@ impl PlacedSolid {
             let t = Vec3::new(d.dot(self.rot.x_axis), d.dot(self.rot.y_axis), d.dot(self.rot.z_axis));
             obb_sat_fast(t, a.half, b.half, rel_r, abs_r).unwrap_or(0.0)
         };
-        deepest(a, b, by, lo, hi, enough, &pair)
+        let a_end = scratch_a.len();
+        let b_end = scratch_b.len();
+        deepest(
+            &self.boxes,
+            &other.boxes,
+            &mut scratch_a,
+            0..a_end,
+            &mut scratch_b,
+            0..b_end,
+            by,
+            lo,
+            hi,
+            enough,
+            &pair,
+        )
     }
 }
 
-/// Largest `pair` depth between the boxes `a` and `b` (moved by `-by`) that meet in `[lo, hi]`. Halves the
-/// space until few are left on one side: large curved parts have tens of thousands of boxes.
+/// Largest `pair` depth between the boxes in `scratch_a[a_range]` and `scratch_b[b_range]`
+/// (moved by `-by`) that meet in `[lo, hi]`. Uses stack-like reusable index arenas so recursive
+/// subdivision performs zero per-node heap allocations.
+#[allow(clippy::too_many_arguments)]
 fn deepest(
-    a: Vec<&WorldBox>,
-    b: Vec<&WorldBox>,
+    boxes_a: &[WorldBox],
+    boxes_b: &[WorldBox],
+    scratch_a: &mut Vec<u32>,
+    a_range: std::ops::Range<usize>,
+    scratch_b: &mut Vec<u32>,
+    b_range: std::ops::Range<usize>,
     by: Vec3,
     lo: Vec3,
     hi: Vec3,
     enough: f32,
-    pair: &impl Fn(&WorldBox, &WorldBox) -> f32,
+    pair: &impl Fn(u32, u32) -> f32,
 ) -> f32 {
+    let a_len = a_range.len();
+    let b_len = b_range.len();
+    if a_len == 0 || b_len == 0 {
+        return 0.0;
+    }
     let mut depth = 0.0f32;
-    if a.len().min(b.len()) > 4 {
+    if a_len.min(b_len) > 4 {
         let size = hi - lo;
         let k = (0..3).max_by(|&i, &j| size[i].total_cmp(&size[j])).unwrap();
         let mid = 0.5 * (lo[k] + hi[k]);
-        let half = |up: bool| {
-            let on_side = |min: f32, max: f32| if up { max >= mid } else { min <= mid };
-            let of_a = |a: &&&WorldBox| on_side(a.aabb_min[k], a.aabb_max[k]);
-            let of_b = |b: &&&WorldBox| on_side(b.aabb_min[k] - by[k], b.aabb_max[k] - by[k]);
-            let (mut lo, mut hi) = (lo, hi);
-            if up { lo[k] = mid } else { hi[k] = mid }
-            let a: Vec<&WorldBox> = a.iter().filter(of_a).copied().collect();
-            let b: Vec<&WorldBox> = b.iter().filter(of_b).copied().collect();
-            (a, b, lo, hi)
-        };
-        let halves = [half(false), half(true)];
-        // Pointless once most boxes reach across the middle
-        if halves.iter().map(|h| h.0.len() * h.1.len()).sum::<usize>() < a.len() * b.len() * 19 / 20 {
-            for (a, b, lo, hi) in halves {
-                depth = depth.max(deepest(a, b, by, lo, hi, enough, pair));
-                if depth > enough {
-                    break;
+
+        let mut lo_a = 0usize;
+        let mut hi_a = 0usize;
+        for idx in a_range.clone() {
+            let b = &boxes_a[scratch_a[idx] as usize];
+            if b.aabb_min[k] <= mid {
+                lo_a += 1;
+            }
+            if b.aabb_max[k] >= mid {
+                hi_a += 1;
+            }
+        }
+        let mut lo_b = 0usize;
+        let mut hi_b = 0usize;
+        for idx in b_range.clone() {
+            let b = &boxes_b[scratch_b[idx] as usize];
+            if b.aabb_min[k] - by[k] <= mid {
+                lo_b += 1;
+            }
+            if b.aabb_max[k] - by[k] >= mid {
+                hi_b += 1;
+            }
+        }
+
+        if lo_a * lo_b + hi_a * hi_b < a_len * b_len * 19 / 20 {
+            let saved_a = scratch_a.len();
+            let saved_b = scratch_b.len();
+
+            // Lower half
+            if lo_a > 0 && lo_b > 0 {
+                let a0 = scratch_a.len();
+                for idx in a_range.clone() {
+                    let id = scratch_a[idx];
+                    if boxes_a[id as usize].aabb_min[k] <= mid {
+                        scratch_a.push(id);
+                    }
                 }
+                let a1 = scratch_a.len();
+                let b0 = scratch_b.len();
+                for idx in b_range.clone() {
+                    let id = scratch_b[idx];
+                    if boxes_b[id as usize].aabb_min[k] - by[k] <= mid {
+                        scratch_b.push(id);
+                    }
+                }
+                let b1 = scratch_b.len();
+                let mut child_hi = hi;
+                child_hi[k] = mid;
+                depth = depth.max(deepest(
+                    boxes_a, boxes_b, scratch_a, a0..a1, scratch_b, b0..b1, by, lo, child_hi,
+                    enough, pair,
+                ));
+                scratch_a.truncate(saved_a);
+                scratch_b.truncate(saved_b);
+            }
+
+            // Upper half
+            if depth <= enough && hi_a > 0 && hi_b > 0 {
+                let a0 = scratch_a.len();
+                for idx in a_range.clone() {
+                    let id = scratch_a[idx];
+                    if boxes_a[id as usize].aabb_max[k] >= mid {
+                        scratch_a.push(id);
+                    }
+                }
+                let a1 = scratch_a.len();
+                let b0 = scratch_b.len();
+                for idx in b_range.clone() {
+                    let id = scratch_b[idx];
+                    if boxes_b[id as usize].aabb_max[k] - by[k] >= mid {
+                        scratch_b.push(id);
+                    }
+                }
+                let b1 = scratch_b.len();
+                let mut child_lo = lo;
+                child_lo[k] = mid;
+                depth = depth.max(deepest(
+                    boxes_a, boxes_b, scratch_a, a0..a1, scratch_b, b0..b1, by, child_lo, hi,
+                    enough, pair,
+                ));
+                scratch_a.truncate(saved_a);
+                scratch_b.truncate(saved_b);
             }
             return depth;
         }
     }
-    for a in &a {
-        for b in &b {
-            depth = depth.max(pair(a, b));
+    for ai in a_range {
+        let a_id = scratch_a[ai];
+        for bi in b_range.clone() {
+            depth = depth.max(pair(a_id, scratch_b[bi]));
             if depth > enough {
                 return depth;
             }
         }
     }
     depth
+}
+
+/// Slab test: does line segment `p0..p1` intersect axis-aligned box `[bmin, bmax]`?
+#[inline]
+fn segment_hits_aabb(p0: Vec3, p1: Vec3, bmin: Vec3, bmax: Vec3) -> bool {
+    let d = p1 - p0;
+    let mut tmin = 0.0f32;
+    let mut tmax = 1.0f32;
+    for k in 0..3 {
+        if d[k].abs() < 1e-7 {
+            if p0[k] < bmin[k] || p0[k] > bmax[k] {
+                return false;
+            }
+        } else {
+            let inv = 1.0 / d[k];
+            let mut t0 = (bmin[k] - p0[k]) * inv;
+            let mut t1 = (bmax[k] - p0[k]) * inv;
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+            }
+            tmin = tmin.max(t0);
+            tmax = tmax.min(t1);
+            if tmin > tmax {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// The inside of all obstacles as voxels: rejects most blocked poses after a few skin points, long
@@ -174,9 +402,20 @@ impl ObstacleGrid {
         };
         for o in obstacles {
             let to_part = o.rot.transpose();
+            // Half-width of one grid cell projected into `o`'s local box frame: only mark a voxel
+            // solid when the ENTIRE cell lies inside an obstacle box so narrow slots/clips (< cell)
+            // between separate boxes are never bridged and falsely rejected.
+            let cell_half_local = Vec3::new(
+                to_part.x_axis.x.abs() + to_part.y_axis.x.abs() + to_part.z_axis.x.abs(),
+                to_part.x_axis.y.abs() + to_part.y_axis.y.abs() + to_part.z_axis.y.abs(),
+                to_part.x_axis.z.abs() + to_part.y_axis.z.abs() + to_part.z_axis.z.abs(),
+            ) * (0.5 * cell);
             for b in &o.boxes {
-                // Whole again, so that neighbouring boxes leave no gap
-                let half = b.half + Vec3::splat(DEFAULT_TOLERANCE_LDU + 0.05);
+                // Whole again, minus cell half-extent so narrow gaps remain open
+                let half = b.half + Vec3::splat(DEFAULT_TOLERANCE_LDU + 0.05) - cell_half_local;
+                if half.cmple(Vec3::ZERO).any() {
+                    continue;
+                }
                 let index = |v: Vec3| ((v - lo) * g.inv_cell).to_array();
                 let from = index(b.aabb_min).map(|v| v.max(0.0) as usize);
                 let to = index(b.aabb_max).map(|v| v.ceil().max(-1.0) as i64);
@@ -193,31 +432,97 @@ impl ObstacleGrid {
                 }
             }
         }
-        for _ in 0..((max_overlap / cell) as usize).max(1) {
-            g.peel();
-        }
+        // Conservative separable 3-pass 1D erosion by cube radius `layers`: mathematically identical
+        // to `layers` iterations of 26-connected 3D peeling, in O(1) per voxel (~30x faster!).
+        let layers = ((max_overlap + 0.5 * cell) / cell).ceil() as usize + 1;
+        g.erode_separable(layers);
         g
     }
 
-    /// Remove the outermost layer of voxels.
-    fn peel(&mut self) {
+    /// Exact separable 1D box erosion along Z, Y, X of radius `r` (equivalent to `r` passes of
+    /// 26-connected cube peeling, clearing any voxel within `r` steps of an empty voxel or border).
+    fn erode_separable(&mut self, r: usize) {
+        if r == 0 || self.solid.is_empty() {
+            return;
+        }
         let [nx, ny, nz] = self.dims;
-        let old = std::mem::take(&mut self.solid);
-        let at = |x: usize, y: usize, z: usize| x < nx && y < ny && z < nz && old[(x * ny + y) * nz + z];
-        self.solid = (0..old.len())
-            .into_par_iter()
-            .map(|i| {
-                let (x, y, z) = (i / (ny * nz), i / nz % ny, i % nz);
-                // Below 0 wraps around and is outside as well
-                old[i]
-                    && at(x.wrapping_sub(1), y, z)
-                    && at(x + 1, y, z)
-                    && at(x, y.wrapping_sub(1), z)
-                    && at(x, y + 1, z)
-                    && at(x, y, z.wrapping_sub(1))
-                    && at(x, y, z + 1)
-            })
-            .collect();
+        let span = 2 * r + 1;
+        if nx < span || ny < span || nz < span {
+            self.solid.fill(false);
+            return;
+        }
+        let mut tmp = vec![false; self.solid.len()];
+        // Pass 1: erode along Z (innermost contiguous dimension)
+        tmp.par_chunks_mut(nz)
+            .enumerate()
+            .for_each(|(xy, dst)| {
+                let src = &self.solid[xy * nz..(xy + 1) * nz];
+                let mut run = 0usize;
+                for z in 0..nz {
+                    if src[z] {
+                        run += 1;
+                        if run >= span {
+                            dst[z - r] = true;
+                        }
+                    } else {
+                        run = 0;
+                    }
+                }
+            });
+        // Pass 2: erode along Y
+        self.solid.fill(false);
+        self.solid
+            .par_chunks_mut(ny * nz)
+            .enumerate()
+            .for_each(|(x, dst_plane)| {
+                let src_plane = &tmp[x * ny * nz..(x + 1) * ny * nz];
+                let mut run = vec![0usize; nz];
+                for y in 0..ny {
+                    let srow = &src_plane[y * nz..(y + 1) * nz];
+                    if y + 1 >= span {
+                        let drow = &mut dst_plane[(y - r) * nz..(y - r + 1) * nz];
+                        for z in 0..nz {
+                            if srow[z] {
+                                run[z] += 1;
+                                if run[z] >= span {
+                                    drow[z] = true;
+                                }
+                            } else {
+                                run[z] = 0;
+                            }
+                        }
+                    } else {
+                        for z in 0..nz {
+                            run[z] = if srow[z] { run[z] + 1 } else { 0 };
+                        }
+                    }
+                }
+            });
+        // Pass 3: erode along X
+        tmp.fill(false);
+        let plane = ny * nz;
+        let mut run = vec![0usize; plane];
+        for x in 0..nx {
+            let sp = &self.solid[x * plane..(x + 1) * plane];
+            if x + 1 >= span {
+                let dp = &mut tmp[(x - r) * plane..(x - r + 1) * plane];
+                for k in 0..plane {
+                    if sp[k] {
+                        run[k] += 1;
+                        if run[k] >= span {
+                            dp[k] = true;
+                        }
+                    } else {
+                        run[k] = 0;
+                    }
+                }
+            } else {
+                for k in 0..plane {
+                    run[k] = if sp[k] { run[k] + 1 } else { 0 };
+                }
+            }
+        }
+        self.solid = tmp;
     }
 
     #[inline]
@@ -306,4 +611,50 @@ fn obb_sat_fast(t: Vec3, ea: Vec3, eb: Vec3, r: Mat3, ar: Mat3) -> Option<f32> {
     }
 
     Some(min_pen)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_obstacle_grid_peel_is_strict_conservative_lower_bound() {
+        // Fixed cube [0, 40]^3. A point 1.0 LDU inside the cube must NOT trigger ObstacleGrid
+        // when max_overlap = 1.5 LDU (neither on faces nor near edges/corners!).
+        let box_fixed = [SolidBox::new(Vec3::ZERO, Vec3::splat(40.0))];
+        let fixed = PlacedSolid::new(&box_fixed, Mat3::IDENTITY, Vec3::ZERO, DEFAULT_TOLERANCE_LDU)
+            .unwrap();
+        let grid = ObstacleGrid::new(&[fixed], Vec3::splat(-10.0), Vec3::splat(50.0), 1.5);
+
+        // Shallow points 1.0 LDU inside a face and 1.2 LDU inside a diagonal edge must be clear
+        assert!(!grid.contains(Vec3::new(1.0, 20.0, 20.0)));
+        assert!(!grid.contains(Vec3::new(39.0, 20.0, 20.0)));
+        assert!(!grid.contains(Vec3::new(1.2, 1.2, 20.0)));
+        // Deep interior point (20 LDU inside) must be marked solid
+        assert!(grid.contains(Vec3::new(20.0, 20.0, 20.0)));
+    }
+
+    #[test]
+    fn test_placed_solid_bounds_enclose_thin_boundary_flange() {
+        // Thin flange [0, 0.2] x [0, 10] x [0, 10] shrunk by tol=0.35 clamps half.x to 0.05
+        // centered at x = 0.10 -> extends to [0.05, 0.15]. PlacedSolid.min/max must strictly
+        // enclose every WorldBox's aabb_min/aabb_max even under rotation.
+        let thin = [SolidBox::new(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.2, 10.0, 10.0))];
+        let rot = Mat3::from_rotation_y(0.7) * Mat3::from_rotation_z(-0.4);
+        let solid = PlacedSolid::new(&thin, rot, Vec3::new(5.0, -3.0, 2.0), 0.35).unwrap();
+        for b in &solid.boxes {
+            assert!(
+                solid.min.cmple(b.aabb_min + Vec3::splat(1e-5)).all(),
+                "min {} failed to enclose {}",
+                solid.min,
+                b.aabb_min
+            );
+            assert!(
+                solid.max.cmpge(b.aabb_max - Vec3::splat(1e-5)).all(),
+                "max {} failed to enclose {}",
+                solid.max,
+                b.aabb_max
+            );
+        }
+    }
 }

@@ -261,8 +261,46 @@ inline void write_result(
     results[tg_id] = res;
 }
 
+inline void eval_full_counts(
+    uint lane,
+    uint fine_off,
+    uint fine_len,
+    float tol,
+    float off2,
+    float3 r0,
+    float3 r1,
+    float3 r2,
+    float3 t,
+    device const PackedPoint* fine_pts,
+    constant SurfaceParams& sp,
+    device const uint* grid_idx,
+    device const PackedPoint* sites,
+    thread uint& tot_good,
+    thread uint& tot_out
+) {
+    const float OUT_OFF2 = 1600.0f;
+    uint l_good = 0u;
+    uint l_out = 0u;
+    for (uint i = lane; i < fine_len; i += 32u) {
+        PackedPoint pt = fine_pts[fine_off + i];
+        float3 q = rot_mul(r0, r1, r2, float3(pt.x, pt.y, pt.z)) + t;
+        float h, m2;
+        float3 n_s;
+        surface_sd(q, sp, grid_idx, sites, h, m2, n_s);
+        float3 n_p = rot_mul(r0, r1, r2, decode_oct_normal(pt.normal_oct));
+        float c = fabs(dot(n_s, n_p));
+        bool on = m2 < off2;
+        if (on && fabs(h) < tol && c > 0.93f) l_good += 1u;
+        if ((on || m2 < OUT_OFF2) && h > tol && c > 0.5f) l_out += 1u;
+    }
+    tot_good = simd_sum(l_good);
+    tot_out = simd_sum(l_out);
+}
+
 inline void finish_fine_score(
     BestPose best,
+    BestPose best_s4,
+    int status,
     uint tg_id,
     uint lane,
     uint fine_off,
@@ -283,34 +321,50 @@ inline void finish_fine_score(
     device RefineResult* results
 ) {
     float off2 = off * off;
-    const float OUT_OFF2 = 1600.0f;
-    uint l_good = 0u;
-    uint l_out = 0u;
-    for (uint i = lane; i < fine_len; i += 32u) {
-        PackedPoint pt = fine_pts[fine_off + i];
-        float3 q = rot_mul(r0, r1, r2, float3(pt.x, pt.y, pt.z)) + t;
-        float h, m2;
-        float3 n_s;
-        surface_sd(q, sp, grid_idx, sites, h, m2, n_s);
-        float3 n_p = rot_mul(r0, r1, r2, decode_oct_normal(pt.normal_oct));
-        float c = fabs(dot(n_s, n_p));
-        bool on = m2 < off2;
-        if (on && fabs(h) < tol && c > 0.93f) l_good += 1u;
-        if ((on || m2 < OUT_OFF2) && h > tol && c > 0.5f) l_out += 1u;
-    }
-    uint tot_good = simd_sum(l_good);
-    uint tot_out = simd_sum(l_out);
-    if (lane == 0u) {
-        // Ties go to the final pose, as on the CPU
-        if (!(best.s > float(tot_good) - out_pen * float(tot_out))) {
-            best.good = tot_good; best.out = tot_out;
-            best.r0 = r0; best.r1 = r1; best.r2 = r2; best.t = t;
+    if (status == 0) {
+        if (best_s4.s > 0.0f) {
+            uint sg, so;
+            eval_full_counts(lane, fine_off, fine_len, tol, off2, best_s4.r0, best_s4.r1, best_s4.r2, best_s4.t, fine_pts, sp, grid_idx, sites, sg, so);
+            keep_best(best, sg, so, out_pen, best_s4.r0, best_s4.r1, best_s4.r2, best_s4.t);
         }
+        if (lane == 0u) {
+            if (best.s > 0.0f) {
+                write_result(best, part_idx, pt_area, out_pen, tg_id, results);
+            } else {
+                RefineResult res;
+                res.scores = float4(0.0f);
+                res.r0 = float4(0.0f); res.r1 = float4(0.0f); res.r2 = float4(0.0f);
+                res.t_part = float4(0.0f, 0.0f, 0.0f, as_type<float>(part_idx));
+                results[tg_id] = res;
+            }
+        }
+        return;
+    }
+
+    uint tot_good, tot_out;
+    eval_full_counts(lane, fine_off, fine_len, tol, off2, r0, r1, r2, t, fine_pts, sp, grid_idx, sites, tot_good, tot_out);
+    float fin_s = float(tot_good) - out_pen * float(tot_out);
+    // Ties go to the final pose, matching CPU
+    if (!(best.s > fin_s)) {
+        best.s = fin_s; best.good = tot_good; best.out = tot_out;
+        best.r0 = r0; best.r1 = r1; best.r2 = r2; best.t = t;
+    }
+    // Rescue intermediate stride-4 peak if it beat all full-resolution evaluations
+    if (best_s4.s * 4.0f > best.s) {
+        uint sg, so;
+        eval_full_counts(lane, fine_off, fine_len, tol, off2, best_s4.r0, best_s4.r1, best_s4.r2, best_s4.t, fine_pts, sp, grid_idx, sites, sg, so);
+        float s_full = float(sg) - out_pen * float(so);
+        if (s_full > best.s) {
+            best.s = s_full; best.good = sg; best.out = so;
+            best.r0 = best_s4.r0; best.r1 = best_s4.r1; best.r2 = best_s4.r2; best.t = best_s4.t;
+        }
+    }
+    if (lane == 0u) {
         write_result(best, part_idx, pt_area, out_pen, tg_id, results);
     }
 }
 
-// Kernel 2A: Specialized 3-DOF symmetric ICP (1 SIMD group = 32 lanes, ZERO threadgroup memory/barriers!)
+// Kernel 2A: Specialized 3-DOF 2-stage symmetric ICP (1 SIMD group = 32 lanes, ZERO TG memory/barriers!)
 kernel void refine_icp_sym(
     device const PackedPoint* fine_pts [[buffer(0)]],
     device const RefineTask* tasks     [[buffer(1)]],
@@ -336,15 +390,19 @@ kernel void refine_icp_sym(
     const float GATES[12] = {28.0f, 28.0f, 28.0f, 20.0f, 20.0f, 16.0f, 16.0f, 12.0f, 12.0f, 9.0f, 9.0f, 9.0f};
     const float tol = task.r0.w, off2 = task.r1.w * task.r1.w, out_pen = task.r2.w;
     BestPose best = {0.0f, 0u, 0u, r0, r1, r2, t};
+    BestPose best_s4 = {0.0f, 0u, 0u, r0, r1, r2, t};
     const float INV_ROT_SCALE = 1.0f / 50.0f;
     const float INV_HUBER_DELTA = 1.0f / 3.0f;
     const float M2_MAX = 81.0f;
-    uint min_active = uint(ceil(1500.0f / max(pt_area, 1e-6f)));
-    float abs_lam = 1e-2f / max(pt_area, 1e-6f);
 
     int status = 1; // 1=running, 2=converged, 0=rejected
     for (int iter = 0; iter < 12; ++iter) {
         if (status != 1) break;
+        uint step = (fine_len >= 512u && iter >= 1 && iter <= 9) ? 4u : 1u;
+        float eff_area = max(pt_area * float(step), 1e-6f);
+        uint min_active = uint(ceil(1500.0f / eff_area));
+        float abs_lam = 1e-2f / eff_area;
+
         float3 c_world = rot_mul(r0, r1, r2, center_local) + t;
         float3 pivot = float3(0.0f, c_world.y, c_world.z);
         float h_gate = GATES[iter];
@@ -353,7 +411,7 @@ kernel void refine_icp_sym(
         float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f;
         uint active = 0u, n_good = 0u, n_out = 0u;
 
-        for (uint i = lane; i < fine_len; i += 32u) {
+        for (uint i = lane * step; i < fine_len; i += 32u * step) {
             PackedPoint pt = fine_pts[fine_off + i];
             float3 q = rot_mul(r0, r1, r2, float3(pt.x, pt.y, pt.z)) + t;
             float h, m2;
@@ -377,7 +435,13 @@ kernel void refine_icp_sym(
             b0 -= wj0 * h;   b1 -= wj1 * h;   b2 -= wj2 * h;
         }
 
-        keep_best(best, simd_sum(n_good), simd_sum(n_out), out_pen, r0, r1, r2, t);
+        uint sg = simd_sum(n_good);
+        uint so = simd_sum(n_out);
+        if (step == 1u) {
+            keep_best(best, sg, so, out_pen, r0, r1, r2, t);
+        } else {
+            keep_best(best_s4, sg, so, out_pen, r0, r1, r2, t);
+        }
         uint tot_active = simd_sum(active);
         if (tot_active < min_active) {
             status = 0;
@@ -421,34 +485,21 @@ kernel void refine_icp_sym(
         r0 = nr0; r1 = nr1; r2 = nr2;
         t = pivot + rot_mul(d0, d1, d2, t - pivot) + dt;
 
-        // Only break on convergence once inside the final 9-LDU gate!
-        if (iter >= 9 && fabs(wx) < 1e-4f && dlen < 0.03f) {
+        // Only break on convergence once inside the final full-res 9-LDU gate!
+        if (iter >= 10 && fabs(wx) < 1e-4f && dlen < 0.03f) {
             status = 2;
         }
     }
 
-    if (status == 0) {
-        if (lane == 0u && best.s > 0.0f) {
-            write_result(best, part_idx, pt_area, out_pen, tg_id, results);
-        } else if (lane == 0u) {
-            RefineResult res;
-            res.scores = float4(0.0f);
-            res.r0 = float4(0.0f); res.r1 = float4(0.0f); res.r2 = float4(0.0f);
-            res.t_part = float4(0.0f, 0.0f, 0.0f, as_type<float>(part_idx));
-            results[tg_id] = res;
-        }
-        return;
-    }
-
     finish_fine_score(
-        best, tg_id, lane, fine_off, fine_len, part_idx, pt_area,
+        best, best_s4, status, tg_id, lane, fine_off, fine_len, part_idx, pt_area,
         task.r0.w, task.r1.w, task.r2.w,
         r0, r1, r2, t,
         fine_pts, sp, grid_idx, sites, results
     );
 }
 
-// Kernel 2B: Specialized 6-DOF free ICP (1 SIMD group = 32 lanes, ZERO threadgroup memory/barriers!)
+// Kernel 2B: Specialized 6-DOF 2-stage free ICP (1 SIMD group = 32 lanes, ZERO TG memory/barriers!)
 kernel void refine_icp_free(
     device const PackedPoint* fine_pts [[buffer(0)]],
     device const RefineTask* tasks     [[buffer(1)]],
@@ -474,15 +525,19 @@ kernel void refine_icp_free(
     const float GATES[12] = {28.0f, 28.0f, 28.0f, 20.0f, 20.0f, 16.0f, 16.0f, 12.0f, 12.0f, 9.0f, 9.0f, 9.0f};
     const float tol = task.r0.w, off2 = task.r1.w * task.r1.w, out_pen = task.r2.w;
     BestPose best = {0.0f, 0u, 0u, r0, r1, r2, t};
+    BestPose best_s4 = {0.0f, 0u, 0u, r0, r1, r2, t};
     const float INV_ROT_SCALE = 1.0f / 50.0f;
     const float INV_HUBER_DELTA = 1.0f / 3.0f;
     const float M2_MAX = 81.0f;
-    uint min_active = uint(ceil(1500.0f / max(pt_area, 1e-6f)));
-    float abs_lam = 1e-2f / max(pt_area, 1e-6f);
 
     int status = 1;
     for (int iter = 0; iter < 12; ++iter) {
         if (status != 1) break;
+        uint step = (fine_len >= 512u && iter >= 1 && iter <= 9) ? 4u : 1u;
+        float eff_area = max(pt_area * float(step), 1e-6f);
+        uint min_active = uint(ceil(1500.0f / eff_area));
+        float abs_lam = 1e-2f / eff_area;
+
         float3 pivot = rot_mul(r0, r1, r2, center_local) + t;
         float h_gate = GATES[iter];
 
@@ -496,7 +551,7 @@ kernel void refine_icp_free(
         float b0=0, b1=0, b2=0, b3=0, b4=0, b5=0;
         uint active = 0u, n_good = 0u, n_out = 0u;
 
-        for (uint i = lane; i < fine_len; i += 32u) {
+        for (uint i = lane * step; i < fine_len; i += 32u * step) {
             PackedPoint pt = fine_pts[fine_off + i];
             float3 q = rot_mul(r0, r1, r2, float3(pt.x, pt.y, pt.z)) + t;
             float h, m2;
@@ -528,7 +583,13 @@ kernel void refine_icp_free(
             b3 -= w3 * h; b4 -= w4 * h; b5 -= w5 * h;
         }
 
-        keep_best(best, simd_sum(n_good), simd_sum(n_out), out_pen, r0, r1, r2, t);
+        uint sg = simd_sum(n_good);
+        uint so = simd_sum(n_out);
+        if (step == 1u) {
+            keep_best(best, sg, so, out_pen, r0, r1, r2, t);
+        } else {
+            keep_best(best_s4, sg, so, out_pen, r0, r1, r2, t);
+        }
         uint tot_active = simd_sum(active);
         if (tot_active < min_active) {
             status = 0;
@@ -595,26 +656,13 @@ kernel void refine_icp_free(
         r0 = nr0; r1 = nr1; r2 = nr2;
         t = pivot + rot_mul(d0, d1, d2, t - pivot) + dt;
 
-        if (iter >= 9 && olen < 1e-4f && dlen < 0.03f) {
+        if (iter >= 10 && olen < 1e-4f && dlen < 0.03f) {
             status = 2;
         }
     }
 
-    if (status == 0) {
-        if (lane == 0u && best.s > 0.0f) {
-            write_result(best, part_idx, pt_area, out_pen, tg_id, results);
-        } else if (lane == 0u) {
-            RefineResult res;
-            res.scores = float4(0.0f);
-            res.r0 = float4(0.0f); res.r1 = float4(0.0f); res.r2 = float4(0.0f);
-            res.t_part = float4(0.0f, 0.0f, 0.0f, as_type<float>(part_idx));
-            results[tg_id] = res;
-        }
-        return;
-    }
-
     finish_fine_score(
-        best, tg_id, lane, fine_off, fine_len, part_idx, pt_area,
+        best, best_s4, status, tg_id, lane, fine_off, fine_len, part_idx, pt_area,
         task.r0.w, task.r1.w, task.r2.w,
         r0, r1, r2, t,
         fine_pts, sp, grid_idx, sites, results

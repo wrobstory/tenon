@@ -78,6 +78,33 @@ case class ClearancePair(
   def posB = Vec3(bx, by, bz)
 }
 
+// Fixed-obstacle half-space SDF repulsion plane refreshed per outer iteration from PlacedSolid::signed_distance.
+// Keeps `q = posePoint(pose, localPos)` on the clear side of `planePos` along outward `planeNorm` by `margin`.
+case class ObstaclePush(
+  partIdx,
+  lx, ly, lz,
+  px, py, pz,
+  nx, ny, nz,
+  margin, weight,
+) {
+  def localPos = Vec3(lx, ly, lz)
+  def planePos = Vec3(px, py, pz)
+  def planeNorm = Vec3(nx, ny, nz)
+}
+
+// Smooth Gaussian surface-coverage pull: `weight * (1 - exp(-||q - targetPos||^2 * invSigma2))`.
+// Pulls the part's nearest local skin point toward target fairing sites so panels cover the target
+// rather than sliding off edges.
+case class CoverObs(
+  partIdx,
+  lx, ly, lz,
+  sx, sy, sz,
+  invSigma2, weight,
+) {
+  def localPos = Vec3(lx, ly, lz)
+  def targetPos = Vec3(sx, sy, sz)
+}
+
 // Hyperparameters for the differentiable multi-part assembly energy.
 case class OptWeights(huberDelta, outMargin, outWeight, normWeight, regWeight)
 
@@ -175,6 +202,20 @@ def clearanceEnergy(poseA, poseB, cl) = {
   val pb = posePoint(poseB, cl.posB)
   val d = ((pa - pb).normSq + 1.0e-4).sqrt
   cl.weight * posSq(cl.minDist - d)
+}
+
+// Fixed-obstacle half-space SDF repulsion barrier (active when signedDist < margin).
+def obstacleEnergy(pose, ob) = {
+  val q = posePoint(pose, ob.localPos)
+  val sd = (q - ob.planePos).dot(ob.planeNorm)
+  ob.weight * posSq(ob.margin - sd)
+}
+
+// Smooth bounded Gaussian coverage loss (0 when covered, smoothly saturates to `weight` when far).
+def coverEnergy(pose, cv) = {
+  val q = posePoint(pose, cv.localPos)
+  val d2 = (q - cv.targetPos).normSq
+  cv.weight * (1.0 - (-d2 * cv.invSigma2).exp)
 }
 
 // Gentle quadratic prior keeping unobservable flat-sliding DOFs well-conditioned.

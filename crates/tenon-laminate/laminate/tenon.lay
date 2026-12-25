@@ -70,6 +70,21 @@ case class ClearancePair(
   minDist: F64, weight: F64,
 )
 
+case class ObstaclePush(
+  partIdx: I32,
+  lx: F64, ly: F64, lz: F64,
+  px: F64, py: F64, pz: F64,
+  nx: F64, ny: F64, nz: F64,
+  margin: F64, weight: F64,
+)
+
+case class CoverObs(
+  partIdx: I32,
+  lx: F64, ly: F64, lz: F64,
+  sx: F64, sy: F64, sz: F64,
+  invSigma2: F64, weight: F64,
+)
+
 case class OptWeights(
   huberDelta: F64,
   outMargin: F64,
@@ -137,13 +152,15 @@ kernel def fineScore[T, P, G, S](
 // deterministic segmented-reduction gather adjoints into `poses: Buf[Pose6, K]`.
 
 @grad
-kernel def assemblyEnergy[K, M, C, E, Q](
+kernel def assemblyEnergy[K, M, C, E, Q, O, V](
   poses: Buf[Pose6, K],
   initPoses: Buf[Pose6, K],
   samples: Buf[SampleObs, M],
   sockets: Buf[SocketPair, C],
   creases: Buf[CreasePull, E],
   clearances: Buf[ClearancePair, Q],
+  obstacles: Buf[ObstaclePush, O],
+  covers: Buf[CoverObs, V],
   weights: OptWeights,
 ): F64 = {
   val eSurf = samples.view.map { obs =>
@@ -162,9 +179,17 @@ kernel def assemblyEnergy[K, M, C, E, Q](
     clearanceEnergy(poses(cl.partA), poses(cl.partB), cl)
   }.sum
 
+  val eObs = obstacles.view.map { ob =>
+    obstacleEnergy(poses(ob.partIdx), ob)
+  }.sum
+
+  val eCov = covers.view.map { cv =>
+    coverEnergy(poses(cv.partIdx), cv)
+  }.sum
+
   val eReg = poses.zip(initPoses).map { (p, p0) =>
     poseRegEnergy(p, p0, weights.regWeight)
   }.sum
 
-  eSurf + eSock + eCrease + eClear + eReg
+  eSurf + eSock + eCrease + eClear + eObs + eCov + eReg
 }

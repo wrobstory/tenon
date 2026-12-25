@@ -566,7 +566,7 @@ dependencies = [
 
 [[package]]
 name = "tenon-atlas"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -583,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "tenon-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -602,7 +602,7 @@ dependencies = [
 
 [[package]]
 name = "tenon-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -617,7 +617,7 @@ dependencies = [
 
 [[package]]
 name = "tenon-cpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "glam",
@@ -632,7 +632,7 @@ dependencies = [
 
 [[package]]
 name = "tenon-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "glam",
@@ -649,21 +649,23 @@ dependencies = [
 
 [[package]]
 name = "tenon-laminate"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "cc",
  "glam",
  "rayon",
  "serde",
+ "serde_json",
  "tenon-atlas",
  "tenon-core",
  "tenon-cpu",
+ "tenon-ldraw",
 ]
 
 [[package]]
 name = "tenon-ldraw"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "flate2",
@@ -676,7 +678,7 @@ dependencies = [
 
 [[package]]
 name = "tenon-metal"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytemuck",

@@ -9,8 +9,16 @@
 
 use anyhow::{Result, bail};
 use tenon_atlas::Atlas;
-use tenon_core::{ComputeBackend, PoseQuery, PreparedSurface, SurfaceQuery, mirror_parts, score_poses};
+use tenon_core::{
+    ComputeBackend, PartSkinCache, PoseQuery, PreparedSurface, SurfaceQuery, mirror_parts,
+    score_poses_cached,
+};
 use tenon_cpu::CpuBackend;
+use tenon_cpu::kinematics::{
+    BallMountQuery, FreeConnectorsQuery, MobilityQuery, PinAndLinkQuery, SweepQuery, TwoPinsQuery,
+    check_mobility, check_sweep, free_connectors, solve_ball_mount, solve_pin_and_link,
+    solve_two_pins,
+};
 use tenon_cpu::outline::{OutlineQuery, search_outline};
 use tenon_cpu::verify::{check_model, overlap_depths};
 #[cfg(feature = "laminate")]
@@ -23,7 +31,7 @@ use std::os::raw::c_char;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
-pub const TENON_ABI_VERSION: u32 = 2;
+pub const TENON_ABI_VERSION: u32 = 3;
 const MAX_FFI_SURFACE_POINTS: usize = 5_000_000;
 
 thread_local! {
@@ -44,6 +52,7 @@ pub struct TenonEngine {
     atlas: Atlas,
     backend: Box<dyn ComputeBackend>,
     pool: rayon::ThreadPool,
+    skin_cache: PartSkinCache,
 }
 
 pub struct TenonPreparedSurface {
@@ -76,6 +85,7 @@ impl TenonEngine {
             atlas,
             backend,
             pool,
+            skin_cache: PartSkinCache::new(),
         })
     }
 }
@@ -88,6 +98,7 @@ unsafe fn cstr_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
 }
 
 fn json_to_cstr<T: serde::Serialize>(val: &T) -> *mut c_char {
+    clear_last_error();
     let s = serde_json::to_string(val).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"));
     CString::new(s)
         .unwrap_or_else(|_| CString::new("{\"error\":\"interior nul\"}").unwrap())
@@ -95,9 +106,13 @@ fn json_to_cstr<T: serde::Serialize>(val: &T) -> *mut c_char {
 }
 
 fn err_to_cstr(msg: impl std::fmt::Display) -> *mut c_char {
-    set_last_error(&msg);
-    let val = serde_json::json!({ "error": msg.to_string() });
-    json_to_cstr(&val)
+    let text = msg.to_string();
+    set_last_error(&text);
+    let val = serde_json::json!({ "error": text });
+    let s = serde_json::to_string(&val).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"));
+    CString::new(s)
+        .unwrap_or_else(|_| CString::new("{\"error\":\"interior nul\"}").unwrap())
+        .into_raw()
 }
 
 #[unsafe(no_mangle)]
@@ -181,6 +196,7 @@ pub unsafe extern "C" fn tenon_engine_info_json(handle: *const TenonEngine) -> *
             "coarse_points": eng.atlas.coarse_points().len(),
             "fine_points": eng.atlas.fine_points().len(),
             "connectors": eng.atlas.connectors().len(),
+            "solid_boxes": eng.atlas.collision_boxes().len(),
         });
         json_to_cstr(&val)
     }));
@@ -318,7 +334,13 @@ pub unsafe extern "C" fn tenon_score_poses_json(
             return err_to_cstr("invalid query json");
         };
         match serde_json::from_str::<PoseQuery>(text) {
-            Ok(q) => json_to_cstr(&eng.pool.install(|| score_poses(&eng.atlas, s.inner.grid(), &q))),
+            Ok(q) => match eng
+                .pool
+                .install(|| score_poses_cached(&eng.atlas, s.inner.grid(), &q, &eng.skin_cache))
+            {
+                Ok(scores) => json_to_cstr(&scores),
+                Err(e) => err_to_cstr(e),
+            },
             Err(e) => err_to_cstr(format!("pose query parse error: {e}")),
         }
     }));
@@ -530,6 +552,227 @@ pub unsafe extern "C" fn tenon_optimize_assembly_json(
         }
     }));
     res.unwrap_or_else(|_| err_to_cstr("panic inside tenon_optimize_assembly_json"))
+}
+
+fn load_model_or_parts(
+    model_path: Option<&str>,
+    parts: Option<Vec<PlacedPart>>,
+) -> Result<Vec<PlacedPart>> {
+    if let Some(p) = parts {
+        Ok(p)
+    } else if let Some(path) = model_path {
+        load_model(Path::new(path))
+    } else {
+        bail!("query must specify either `parts` or `model_path`")
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct FreeConnectorsFfiQuery {
+    #[serde(default)]
+    model_path: Option<String>,
+    #[serde(default)]
+    parts: Option<Vec<PlacedPart>>,
+    #[serde(flatten)]
+    query: FreeConnectorsQuery,
+}
+
+/// Find unmated connectors whose insertion corridor is unobstructed by solid plastic.
+///
+/// # Safety
+/// `handle` and `query_json` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tenon_free_connectors_json(
+    handle: *const TenonEngine,
+    query_json: *const c_char,
+) -> *mut c_char {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return err_to_cstr("null handle");
+        }
+        let eng = unsafe { &*handle };
+        let Some(text) = (unsafe { cstr_to_str(query_json) }) else {
+            return err_to_cstr("invalid query json");
+        };
+        let q: FreeConnectorsFfiQuery = match serde_json::from_str(text) {
+            Ok(q) => q,
+            Err(e) => return err_to_cstr(format!("free_connectors query parse error: {e}")),
+        };
+        let model = match load_model_or_parts(q.model_path.as_deref(), q.parts) {
+            Ok(m) => m,
+            Err(e) => return err_to_cstr(e),
+        };
+        match eng
+            .pool
+            .install(|| free_connectors(&eng.atlas, &model, &q.query))
+        {
+            Ok(rep) => json_to_cstr(&rep),
+            Err(e) => err_to_cstr(e),
+        }
+    }));
+    res.unwrap_or_else(|_| err_to_cstr("panic inside tenon_free_connectors_json"))
+}
+
+#[derive(serde::Deserialize)]
+struct SweepFfiQuery {
+    #[serde(default)]
+    model_path: Option<String>,
+    #[serde(default)]
+    parts: Option<Vec<PlacedPart>>,
+    #[serde(flatten)]
+    query: SweepQuery,
+}
+
+/// Swept-angle collision check for rotating sub-assemblies (steering forks, swingarms).
+///
+/// # Safety
+/// `handle` and `query_json` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tenon_check_sweep_json(
+    handle: *const TenonEngine,
+    query_json: *const c_char,
+) -> *mut c_char {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return err_to_cstr("null handle");
+        }
+        let eng = unsafe { &*handle };
+        let Some(text) = (unsafe { cstr_to_str(query_json) }) else {
+            return err_to_cstr("invalid query json");
+        };
+        let q: SweepFfiQuery = match serde_json::from_str(text) {
+            Ok(q) => q,
+            Err(e) => return err_to_cstr(format!("check_sweep query parse error: {e}")),
+        };
+        let model = match load_model_or_parts(q.model_path.as_deref(), q.parts) {
+            Ok(m) => m,
+            Err(e) => return err_to_cstr(e),
+        };
+        match eng.pool.install(|| check_sweep(&eng.atlas, &model, &q.query)) {
+            Ok(rep) => json_to_cstr(&rep),
+            Err(e) => err_to_cstr(e),
+        }
+    }));
+    res.unwrap_or_else(|_| err_to_cstr("panic inside tenon_check_sweep_json"))
+}
+
+#[derive(serde::Deserialize)]
+struct MobilityFfiQuery {
+    #[serde(default)]
+    model_path: Option<String>,
+    #[serde(default)]
+    parts: Option<Vec<PlacedPart>>,
+    #[serde(flatten)]
+    query: MobilityQuery,
+}
+
+/// Infinitesimal kinematic rigidity & DOF analysis (`free_dofs`, `rigid_bodies`, `modes`).
+///
+/// # Safety
+/// `handle` and `query_json` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tenon_check_mobility_json(
+    handle: *const TenonEngine,
+    query_json: *const c_char,
+) -> *mut c_char {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return err_to_cstr("null handle");
+        }
+        let eng = unsafe { &*handle };
+        let Some(text) = (unsafe { cstr_to_str(query_json) }) else {
+            return err_to_cstr("invalid query json");
+        };
+        let q: MobilityFfiQuery = match serde_json::from_str(text) {
+            Ok(q) => q,
+            Err(e) => return err_to_cstr(format!("check_mobility query parse error: {e}")),
+        };
+        let model = match load_model_or_parts(q.model_path.as_deref(), q.parts) {
+            Ok(m) => m,
+            Err(e) => return err_to_cstr(e),
+        };
+        match eng
+            .pool
+            .install(|| check_mobility(&eng.atlas, &model, &q.query))
+        {
+            Ok(rep) => json_to_cstr(&rep),
+            Err(e) => err_to_cstr(e),
+        }
+    }));
+    res.unwrap_or_else(|_| err_to_cstr("panic inside tenon_check_mobility_json"))
+}
+
+/// Exact 2D rigid alignment of two local holes/pins onto two frame holes/pins.
+///
+/// # Safety
+/// `query_json` must be a valid NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tenon_solve_two_pins_json(query_json: *const c_char) -> *mut c_char {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let Some(text) = (unsafe { cstr_to_str(query_json) }) else {
+            return err_to_cstr("invalid query json");
+        };
+        let q: TwoPinsQuery = match serde_json::from_str(text) {
+            Ok(q) => q,
+            Err(e) => return err_to_cstr(format!("solve_two_pins query parse error: {e}")),
+        };
+        match solve_two_pins(&q) {
+            Ok(sols) => json_to_cstr(&sols),
+            Err(e) => err_to_cstr(e),
+        }
+    }));
+    res.unwrap_or_else(|_| err_to_cstr("panic inside tenon_solve_two_pins_json"))
+}
+
+/// Exact 2D pin-and-link solver for tilted Technic mounts using standard beams & L-beams.
+///
+/// # Safety
+/// `query_json` must be a valid NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tenon_solve_pin_and_link_json(query_json: *const c_char) -> *mut c_char {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let Some(text) = (unsafe { cstr_to_str(query_json) }) else {
+            return err_to_cstr("invalid query json");
+        };
+        let q: PinAndLinkQuery = match serde_json::from_str(text) {
+            Ok(q) => q,
+            Err(e) => return err_to_cstr(format!("solve_pin_and_link query parse error: {e}")),
+        };
+        match solve_pin_and_link(&q) {
+            Ok(sols) => json_to_cstr(&sols),
+            Err(e) => err_to_cstr(e),
+        }
+    }));
+    res.unwrap_or_else(|_| err_to_cstr("panic inside tenon_solve_pin_and_link_json"))
+}
+
+/// Solve 3-ball rigid tripod and 2-ball (+ roll sweep) mounts enforcing 38-deg socket cones & obstacle clearance.
+///
+/// # Safety
+/// `handle` and `query_json` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tenon_solve_ball_mount_json(
+    handle: *const TenonEngine,
+    query_json: *const c_char,
+) -> *mut c_char {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return err_to_cstr("null handle");
+        }
+        let eng = unsafe { &*handle };
+        let Some(text) = (unsafe { cstr_to_str(query_json) }) else {
+            return err_to_cstr("invalid query json");
+        };
+        let q: BallMountQuery = match serde_json::from_str(text) {
+            Ok(q) => q,
+            Err(e) => return err_to_cstr(format!("solve_ball_mount query parse error: {e}")),
+        };
+        match eng.pool.install(|| solve_ball_mount(&eng.atlas, &q)) {
+            Ok(sols) => json_to_cstr(&sols),
+            Err(e) => err_to_cstr(e),
+        }
+    }));
+    res.unwrap_or_else(|_| err_to_cstr("panic inside tenon_solve_ball_mount_json"))
 }
 
 /// # Safety

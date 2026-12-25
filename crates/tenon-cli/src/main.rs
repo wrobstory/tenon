@@ -3,13 +3,21 @@
 use anyhow::{Context, Result, bail};
 use tenon_atlas::Atlas;
 use tenon_atlas::builder::{BuildConfig, build_atlas};
-use tenon_core::{Anchor, ComputeBackend, PreparedSurface, SurfaceQuery, mirror_parts};
+use tenon_core::{
+    Anchor, ComputeBackend, PartSkinCache, PoseQuery, PreparedSurface, SurfaceQuery, mirror_parts,
+    score_poses_cached,
+};
 use tenon_cpu::CpuBackend;
+use tenon_cpu::kinematics::{
+    BallMountQuery, FreeConnectorsQuery, MobilityQuery, PinAndLinkQuery, SweepQuery, TwoPinsQuery,
+    check_mobility, check_sweep, free_connectors, solve_ball_mount, solve_pin_and_link,
+    solve_two_pins,
+};
 use tenon_cpu::outline::{OutlineQuery, search_outline};
-use tenon_cpu::verify::check_model;
+use tenon_cpu::verify::{check_model, overlap_depths};
 #[cfg(feature = "laminate")]
 use tenon_laminate::{AssemblyOptProblem, LaminateBackend, optimize_assembly};
-use tenon_ldraw::{LDrawLibrary, PlacedPart, RebrickableColors, load_model};
+use tenon_ldraw::{ConnectorKind, LDrawLibrary, PlacedPart, RebrickableColors, load_model};
 use tenon_metal::MetalBackend;
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -90,12 +98,76 @@ enum Command {
         #[arg(long)]
         json_out: bool,
     },
-    /// Check an `.ldr` / `.mpd` assembly for overlaps and open clean-room connectors
+    /// Check an `.ldr` / `.mpd` assembly for overlaps, joints, and open clean-room connectors
     Check {
         #[arg(long)]
         atlas: PathBuf,
         #[arg(long)]
         model: PathBuf,
+        #[arg(long, default_value_t = 0.35)]
+        tolerance: f32,
+        #[arg(long)]
+        json_out: bool,
+    },
+    /// Find unmated connectors whose insertion mouth/corridor is clear of solid plastic
+    FreeConnectors {
+        #[arg(long)]
+        atlas: PathBuf,
+        #[arg(long)]
+        model: PathBuf,
+        /// Optional connector kinds to include (comma-separated, e.g. PinHole,AxleHole,Stud)
+        #[arg(long, value_delimiter = ',')]
+        kinds: Vec<String>,
+        #[arg(long, default_value_t = 16.0)]
+        min_clearance: f32,
+        #[arg(long, default_value_t = 4.5)]
+        corridor_radius: f32,
+        #[arg(long, default_value_t = 0.35)]
+        tolerance: f32,
+        #[arg(long)]
+        json_out: bool,
+    },
+    /// Sweep a moving sub-assembly around a hinge/steering axis to verify dynamic clearance
+    CheckSweep {
+        #[arg(long)]
+        atlas: PathBuf,
+        #[arg(long)]
+        model: PathBuf,
+        /// Part indices belonging to the moving sub-assembly (comma-separated, 0-based)
+        #[arg(long, value_delimiter = ',', required = true)]
+        moving: Vec<usize>,
+        /// World pivot point `x,y,z` in LDU
+        #[arg(long)]
+        pivot: String,
+        /// World rotation axis `ax,ay,az`
+        #[arg(long)]
+        axis: String,
+        #[arg(long, allow_hyphen_values = true)]
+        min_deg: f32,
+        #[arg(long, allow_hyphen_values = true)]
+        max_deg: f32,
+        #[arg(long, default_value_t = 25)]
+        steps: usize,
+        #[arg(long, default_value_t = 0.35)]
+        tolerance: f32,
+        #[arg(long)]
+        json_out: bool,
+    },
+    /// Analyze infinitesimal kinematic rigidity and free degrees of freedom (DOFs) of a model
+    CheckMobility {
+        #[arg(long)]
+        atlas: PathBuf,
+        #[arg(long)]
+        model: PathBuf,
+        /// Optional ground part indices (comma-separated; empty auto-grounds largest hub)
+        #[arg(long, value_delimiter = ',')]
+        ground: Vec<usize>,
+        /// Optional subset of part indices to analyze (comma-separated)
+        #[arg(long, value_delimiter = ',')]
+        subset: Vec<usize>,
+        /// Treat Technic pins as torsionally rigid instead of free hinges
+        #[arg(long)]
+        friction_pins_rigid: bool,
         #[arg(long, default_value_t = 0.35)]
         tolerance: f32,
         #[arg(long)]
@@ -168,6 +240,32 @@ impl SurfaceInput {
 
 fn trunc_utf8(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
+}
+
+fn parse_vec3_csv(s: &str, label: &str) -> Result<[f32; 3]> {
+    let parts: Vec<&str> = s.split(',').map(str::trim).collect();
+    if parts.len() != 3 {
+        bail!("{label} must be three comma-separated numbers `x,y,z`, got `{s}`");
+    }
+    Ok([
+        parts[0].parse().with_context(|| format!("invalid {label} x"))?,
+        parts[1].parse().with_context(|| format!("invalid {label} y"))?,
+        parts[2].parse().with_context(|| format!("invalid {label} z"))?,
+    ])
+}
+
+fn parse_connector_kinds(raw: &[String]) -> Result<Vec<ConnectorKind>> {
+    let mut out = Vec::with_capacity(raw.len());
+    for s in raw {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let k: ConnectorKind = serde_json::from_value(Value::String(trimmed.to_string()))
+            .with_context(|| format!("unknown connector kind `{trimmed}`"))?;
+        out.push(k);
+    }
+    Ok(out)
 }
 
 fn make_backend(choice: BackendChoice) -> Result<Box<dyn ComputeBackend>> {
@@ -376,11 +474,13 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 println!(
-                    "Checked {} parts ({} missing from atlas) in {:.2} ms: {} potential overlaps, {} mated connectors, {} open connectors",
+                    "Checked {} parts ({} missing from atlas) in {:.2} ms: {} potential overlaps, {} joints, {} connected group(s), {} mated connectors, {} open connectors",
                     report.parts_checked,
                     report.missing_from_atlas,
                     report.elapsed_ms,
                     report.collision_count,
+                    report.joints.len(),
+                    report.groups.len(),
                     report.mated_connectors,
                     report.open_connectors
                 );
@@ -397,6 +497,141 @@ fn main() -> Result<()> {
                     println!(
                         "  OVERLAP {:.2} LDU: #{} {} <-> #{} {}",
                         c.min_overlap_ldu, c.idx_a, c.part_a, c.idx_b, c.part_b
+                    );
+                }
+            }
+        }
+
+        Command::FreeConnectors {
+            atlas,
+            model,
+            kinds,
+            min_clearance,
+            corridor_radius,
+            tolerance,
+            json_out,
+        } => {
+            let a = Atlas::open(&atlas)?;
+            let placed = load_model(&model)?;
+            let query = FreeConnectorsQuery {
+                kinds: parse_connector_kinds(&kinds)?,
+                min_clearance_ldu: min_clearance,
+                corridor_radius_ldu: corridor_radius,
+                tolerance_ldu: tolerance,
+                ..Default::default()
+            };
+            let report = free_connectors(&a, &placed, &query)?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Free connectors: {} clear (out of {} open) in {:.2} ms",
+                    report.clear_count, report.total_open, report.elapsed_ms
+                );
+                for c in report.connectors.iter().take(30) {
+                    println!(
+                        "  #{} {:8} {:15?} pos=({:6.1},{:6.1},{:6.1}) clear_dirs={}",
+                        c.part_index,
+                        c.part_id,
+                        c.kind,
+                        c.pos[0],
+                        c.pos[1],
+                        c.pos[2],
+                        c.clear_dirs.len()
+                    );
+                }
+            }
+        }
+
+        Command::CheckSweep {
+            atlas,
+            model,
+            moving,
+            pivot,
+            axis,
+            min_deg,
+            max_deg,
+            steps,
+            tolerance,
+            json_out,
+        } => {
+            let a = Atlas::open(&atlas)?;
+            let placed = load_model(&model)?;
+            let query = SweepQuery {
+                moving_indices: moving,
+                pivot: parse_vec3_csv(&pivot, "pivot")?,
+                axis: parse_vec3_csv(&axis, "axis")?,
+                angle_min_deg: min_deg,
+                angle_max_deg: max_deg,
+                steps,
+                tolerance_ldu: tolerance,
+            };
+            let report = check_sweep(&a, &placed, &query)?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Sweep ({} steps, [{:.1}, {:.1}] deg) in {:.2} ms: {} | safe=[{:.1}, {:.1}] deg | worst={:.2} LDU @ {:.1} deg ({} hitting pairs)",
+                    report.steps_checked,
+                    min_deg,
+                    max_deg,
+                    report.elapsed_ms,
+                    if report.clear { "CLEAR" } else { "COLLISION" },
+                    report.safe_min_deg,
+                    report.safe_max_deg,
+                    report.worst_overlap_ldu,
+                    report.worst_angle_deg,
+                    report.hits.len()
+                );
+                for h in report.hits.iter().take(20) {
+                    println!(
+                        "  HIT {:.2} LDU (first {:.1} deg, worst {:.1} deg): moving #{} {} <-> static #{} {}",
+                        h.max_overlap_ldu,
+                        h.first_angle_deg,
+                        h.worst_angle_deg,
+                        h.moving_idx,
+                        h.part_moving,
+                        h.static_idx,
+                        h.part_static
+                    );
+                }
+            }
+        }
+
+        Command::CheckMobility {
+            atlas,
+            model,
+            ground,
+            subset,
+            friction_pins_rigid,
+            tolerance,
+            json_out,
+        } => {
+            let a = Atlas::open(&atlas)?;
+            let placed = load_model(&model)?;
+            let query = MobilityQuery {
+                ground_indices: ground,
+                subset_indices: subset,
+                friction_pins_rigid,
+                tolerance_ldu: tolerance,
+            };
+            let report = check_mobility(&a, &placed, &query)?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Mobility ({} parts -> {} clusters) in {:.2} ms: {} free DOF(s), {} rigid body/bodies, {} movable part(s)",
+                    report.analyzed_parts,
+                    report.contracted_clusters,
+                    report.elapsed_ms,
+                    report.free_dofs,
+                    report.rigid_bodies.len(),
+                    report.movable_parts.len()
+                );
+                for m in report.modes.iter().take(20) {
+                    println!(
+                        "  mode #{}: {:11} ({} parts, sample {:?})",
+                        m.mode_index, m.kind, m.moving_part_count, m.sample_parts
                     );
                 }
             }
@@ -579,7 +814,7 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             } else {
                 println!(
-                    "[{}] Optimized {} parts in {:.2} ms ({} outer iters, {} energy / {} VJP evals): energy {:.1} -> {:.1}",
+                    "[{}] Optimized {} parts in {:.2} ms ({} outer iters, {} energy / {} VJP evals): energy {:.1} -> {:.1} | obstacle_overlap {:.2} -> {:.2} LDU | covered {:.3} -> {:.3}",
                     rep.backend,
                     rep.parts.len(),
                     rep.elapsed_ms,
@@ -587,7 +822,11 @@ fn main() -> Result<()> {
                     rep.energy_evals,
                     rep.vjp_evals,
                     rep.initial_energy,
-                    rep.final_energy
+                    rep.final_energy,
+                    rep.before_max_obstacle_overlap_ldu,
+                    rep.after_max_obstacle_overlap_ldu,
+                    rep.before_covered,
+                    rep.after_covered
                 );
                 for (i, p) in rep.parts.iter().enumerate() {
                     println!(
@@ -627,9 +866,11 @@ fn main() -> Result<()> {
 }
 
 const MAX_PREPARED_SURFACES: usize = 32;
+const MAX_MCP_SURFACE_POINTS: usize = 5_000_000;
 
 struct McpState {
     surfaces: HashMap<String, Box<dyn PreparedSurface>>,
+    skin_cache: PartSkinCache,
     next_id: u64,
 }
 
@@ -641,6 +882,7 @@ fn run_mcp_server(atlas_path: &PathBuf, choice: BackendChoice) -> Result<()> {
     let backend = make_backend(choice)?;
     let mut state = McpState {
         surfaces: HashMap::new(),
+        skin_cache: PartSkinCache::new(),
         next_id: 1,
     };
     let stdin = io::stdin();
@@ -675,8 +917,9 @@ fn run_mcp_server(atlas_path: &PathBuf, choice: BackendChoice) -> Result<()> {
             }),
             "notifications/initialized" => continue,
             "ping" => json!({}),
-            "tools/list" => json!({
-                "tools": [
+            "tools/list" => {
+                #[allow(unused_mut)]
+                let mut tools = match json!([
                     {
                         "name": "atlas_info",
                         "description": "Return active compute backend, loaded LEGO atlas stats, and prepared surface count.",
@@ -750,8 +993,38 @@ fn run_mcp_server(atlas_path: &PathBuf, choice: BackendChoice) -> Result<()> {
                         }
                     },
                     {
+                        "name": "score_poses",
+                        "description": "Score an arbitrary batch of placed parts ([{part_id, rot, pos}]) against a prepared surface_id without moving them. Returns per-pose rms, mean, max, near, covered, tilt, score, good, out.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "surface_id": { "type": "string" },
+                                "poses": { "type": "array" },
+                                "reach": { "type": "number" },
+                                "cover": { "type": "number" },
+                                "tol": { "type": "number" },
+                                "off": { "type": "number" },
+                                "out_penalty": { "type": "number" }
+                            },
+                            "required": ["surface_id", "poses"]
+                        }
+                    },
+                    {
+                        "name": "overlap_depths",
+                        "description": "Fast batch overlap depth check for many candidate placements (candidates: [[{part_id, rot, pos}, ...], ...]) against fixed neighbor parts. Returns depths (LDU, 0 = clear) and missing_parts.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "candidates": { "type": "array" },
+                                "fixed": { "type": "array" },
+                                "tolerance_ldu": { "type": "number" }
+                            },
+                            "required": ["candidates"]
+                        }
+                    },
+                    {
                         "name": "check_model",
-                        "description": "Check a LEGO model: overlaps, joints (studs, pins, axles, bars, clips, tow balls, click hinges), the groups of parts they connect (one group = holds together) and open connectors. Give either model_path (.ldr/.mpd) or parts ([{part_id, rot, pos}]).",
+                        "description": "Check a LEGO model: overlaps, joints (studs, pins, axles, bars, clips, tow balls, big ball joints, click/finger/tilt hinges, gears, chain links & sprockets, tyres on rims), connected groups (one group = holds together), turned_axles, and open connectors. Give either model_path (.ldr/.mpd) or parts ([{part_id, rot, pos}]).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -762,6 +1035,118 @@ fn run_mcp_server(atlas_path: &PathBuf, choice: BackendChoice) -> Result<()> {
                         }
                     },
                     {
+                        "name": "free_connectors",
+                        "description": "Find unmated connectors in a model whose outward insertion corridor is unobstructed by solid plastic. Give either model_path or parts, plus optional region, kinds, min_clearance_ldu, corridor_radius_ldu, tolerance_ldu.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "model_path": { "type": "string" },
+                                "parts": { "type": "array" },
+                                "region": { "type": "array" },
+                                "kinds": { "type": "array", "items": { "type": "string" } },
+                                "min_clearance_ldu": { "type": "number" },
+                                "corridor_radius_ldu": { "type": "number" },
+                                "tolerance_ldu": { "type": "number" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "check_sweep",
+                        "description": "Sweep a moving sub-assembly (moving_indices) around (pivot, axis) across [angle_min_deg, angle_max_deg] and check collisions against stationary parts. Returns clear, safe_min_deg, safe_max_deg, worst_overlap_ldu, and hits.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "model_path": { "type": "string" },
+                                "parts": { "type": "array" },
+                                "moving_indices": { "type": "array", "items": { "type": "integer" } },
+                                "pivot": { "type": "array", "items": { "type": "number" } },
+                                "axis": { "type": "array", "items": { "type": "number" } },
+                                "angle_min_deg": { "type": "number" },
+                                "angle_max_deg": { "type": "number" },
+                                "steps": { "type": "integer" },
+                                "tolerance_ldu": { "type": "number" }
+                            },
+                            "required": ["moving_indices", "pivot", "axis", "angle_min_deg", "angle_max_deg"]
+                        }
+                    },
+                    {
+                        "name": "check_mobility",
+                        "description": "Infinitesimal kinematic rigidity & DOF analysis of a LEGO model via exact rigid-cluster contraction + rank-revealing QR null space. Returns free_dofs (0 = fully rigid), rigid_bodies, movable_parts, and modes.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "model_path": { "type": "string" },
+                                "parts": { "type": "array" },
+                                "ground_indices": { "type": "array", "items": { "type": "integer" } },
+                                "subset_indices": { "type": "array", "items": { "type": "integer" } },
+                                "friction_pins_rigid": { "type": "boolean" },
+                                "tolerance_ldu": { "type": "number" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "solve_two_pins",
+                        "description": "Exact 2D rigid alignment of two local pins/holes onto two frame pins/holes in a plane orthogonal to plane_normal.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "local_a": { "type": "array" },
+                                "local_b": { "type": "array" },
+                                "frame_a": { "type": "array" },
+                                "frame_b": { "type": "array" },
+                                "plane_normal": { "type": "array" },
+                                "base_rot": { "type": "array" },
+                                "allow_swap": { "type": "boolean" },
+                                "max_mismatch_ldu": { "type": "number" }
+                            },
+                            "required": ["local_a", "local_b", "frame_a", "frame_b", "plane_normal"]
+                        }
+                    },
+                    {
+                        "name": "solve_pin_and_link",
+                        "description": "Exact 2D pin-and-link solver for tilted Technic mounts: pins local_pivot to frame_pivot and connects local_attach to candidate frame_anchors via standard Technic beams & L-beams, ranked by target angle, mismatch, and triangulation stiffness.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "local_pivot": { "type": "array" },
+                                "local_attach": { "type": "array" },
+                                "frame_pivot": { "type": "array" },
+                                "frame_anchors": { "type": "array" },
+                                "plane_normal": { "type": "array" },
+                                "base_rot": { "type": "array" },
+                                "target_angle_deg": { "type": "number" },
+                                "angle_range_deg": { "type": "array" },
+                                "link_lengths_ldu": { "type": "array" },
+                                "max_mismatch_ldu": { "type": "number" },
+                                "top": { "type": "integer" }
+                            },
+                            "required": ["local_pivot", "local_attach", "frame_pivot", "frame_anchors", "plane_normal"]
+                        }
+                    },
+                    {
+                        "name": "solve_ball_mount",
+                        "description": "Solve 3-ball rigid tripod and 2-ball (+ 1-DOF roll sweep) tow-ball panel mounts enforcing the 38-degree sideways socket-plate cone limit and exact solid obstacle clearance.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "target_rot": { "type": "array" },
+                                "target_pos": { "type": "array" },
+                                "panel_anchors": { "type": "array" },
+                                "frame_sockets": { "type": "array" },
+                                "panel_parts": { "type": "array" },
+                                "obstacles": { "type": "array" },
+                                "mode": { "type": "string" },
+                                "max_side_angle_deg": { "type": "number" },
+                                "max_pair_error_ldu": { "type": "number" },
+                                "roll_step_deg": { "type": "number" },
+                                "tolerance_ldu": { "type": "number" },
+                                "max_overlap_ldu": { "type": "number" },
+                                "top": { "type": "integer" }
+                            },
+                            "required": ["target_rot", "target_pos", "panel_anchors", "frame_sockets"]
+                        }
+                    },
+                    {
                         "name": "mirror_parts",
                         "description": "The placed parts ([{part_id, rot, pos}]) on the other side of x = 0, with the mirrored sister part where there is one; null for parts without a mirror image.",
                         "inputSchema": {
@@ -769,25 +1154,56 @@ fn run_mcp_server(atlas_path: &PathBuf, choice: BackendChoice) -> Result<()> {
                             "properties": { "parts": { "type": "array" } },
                             "required": ["parts"]
                         }
-                    },
-                    {
-                        "name": "optimize_assembly",
-                        "description": "Jointly optimize 6-DOF poses of multiple coupled LEGO parts against target fairing surfaces, connector sockets, creases, and clearance constraints using Laminate @grad reverse-mode AD.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "surfaces": { "type": "array" },
-                                "parts": { "type": "array" },
-                                "sockets": { "type": "array" },
-                                "creases": { "type": "array" },
-                                "clearances": { "type": "array" },
-                                "config": { "type": "object" }
-                            },
-                            "required": ["surfaces", "parts"]
-                        }
                     }
-                ]
-            }),
+                ]) {
+                    Value::Array(v) => v,
+                    _ => unreachable!(),
+                };
+                #[cfg(feature = "laminate")]
+                tools.push(json!({
+                    "name": "optimize_assembly",
+                    "description": "Jointly optimize 6-DOF poses of multiple coupled LEGO parts against target fairing surfaces, connector sockets, creases, clearance constraints, fixed solid obstacles (SDF repulsion), and smooth surface coverage (config.cover_weight) using Laminate @grad reverse-mode AD.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "surfaces": { "type": "array" },
+                            "parts": { "type": "array" },
+                            "sockets": { "type": "array" },
+                            "creases": { "type": "array" },
+                            "clearances": { "type": "array" },
+                            "obstacles": { "type": "array" },
+                            "config": {
+                                "type": "object",
+                                "properties": {
+                                    "outer_iters": { "type": "integer" },
+                                    "inner_steps": { "type": "integer" },
+                                    "lr_rot": { "type": "number" },
+                                    "lr_trans": { "type": "number" },
+                                    "huber_delta": { "type": "number" },
+                                    "out_margin": { "type": "number" },
+                                    "out_weight": { "type": "number" },
+                                    "norm_weight": { "type": "number" },
+                                    "reg_weight": { "type": "number" },
+                                    "capture_off": { "type": "number" },
+                                    "capture_h": { "type": "number" },
+                                    "eval_tol": { "type": "number" },
+                                    "eval_off": { "type": "number" },
+                                    "eval_out_penalty": { "type": "number" },
+                                    "auto_clearance": { "type": "boolean" },
+                                    "auto_clearance_weight": { "type": "number" },
+                                    "obstacle_margin": { "type": "number" },
+                                    "obstacle_weight": { "type": "number" },
+                                    "obstacle_tolerance_ldu": { "type": "number" },
+                                    "cover_weight": { "type": "number" },
+                                    "cover_sigma": { "type": "number" }
+                                }
+                            }
+                        },
+                        "required": ["surfaces", "parts"]
+                    }
+                }));
+                json!({ "tools": tools })
+            }
             "tools/call" => {
                 let name = req
                     .pointer("/params/name")
@@ -854,6 +1270,9 @@ fn dispatch_mcp_tool(
             let nrms: Vec<[f32; 3]> = serde_json::from_value(
                 args.get("normals").cloned().context("missing normals")?,
             )?;
+            if pts.is_empty() || pts.len() > MAX_MCP_SURFACE_POINTS {
+                bail!("surface point count {} out of bounds (1..={MAX_MCP_SURFACE_POINTS})", pts.len());
+            }
             let prep = backend.prepare_surface(&pts, &nrms, cell, pad)?;
             let build_ms = prep.grid().build_ms;
             let sites = prep.grid().sites.len();
@@ -910,6 +1329,9 @@ fn dispatch_mcp_tool(
             let pad = args.get("pad").and_then(|v| v.as_f64()).unwrap_or(48.0) as f32;
             let input: SurfaceInput = serde_json::from_value(args)?;
             let (pts, nrms, query) = input.into_parts()?;
+            if pts.is_empty() || pts.len() > MAX_MCP_SURFACE_POINTS {
+                bail!("surface point count {} out of bounds (1..={MAX_MCP_SURFACE_POINTS})", pts.len());
+            }
             let prep = backend.prepare_surface(&pts, &nrms, cell, pad)?;
             let rep = backend.search_surface(atlas, prep.as_ref(), &query)?;
             Ok(serde_json::to_string(&json!({
@@ -922,20 +1344,72 @@ fn dispatch_mcp_tool(
             let rep = search_outline(atlas, &q);
             Ok(serde_json::to_string(&rep)?)
         }
+        "score_poses" => {
+            let sid = args
+                .get("surface_id")
+                .and_then(|v| v.as_str())
+                .context("missing surface_id")?;
+            let prep = state
+                .surfaces
+                .get(sid)
+                .with_context(|| format!("unknown surface_id `{sid}`"))?;
+            let q: PoseQuery = serde_json::from_value(args)?;
+            let rep = score_poses_cached(atlas, prep.grid(), &q, &state.skin_cache)?;
+            Ok(serde_json::to_string(&rep)?)
+        }
+        "overlap_depths" => {
+            let tol = args
+                .get("tolerance_ldu")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.35) as f32;
+            let candidates: Vec<Vec<PlacedPart>> = serde_json::from_value(
+                args.get("candidates").cloned().context("missing candidates")?,
+            )?;
+            let fixed: Vec<PlacedPart> = match args.get("fixed") {
+                Some(f) => serde_json::from_value(f.clone())?,
+                None => Vec::new(),
+            };
+            let rep = overlap_depths(atlas, &candidates, &fixed, tol);
+            Ok(serde_json::to_string(&rep)?)
+        }
         "check_model" => {
             let tol = args
                 .get("tolerance_ldu")
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.35) as f32;
-            let placed: Vec<PlacedPart> = match args.get("parts") {
-                Some(parts) => serde_json::from_value(parts.clone())?,
-                None => {
-                    let path = args.get("model_path").and_then(|v| v.as_str());
-                    load_model(&PathBuf::from(path.context("missing model_path or parts")?))?
-                }
-            };
+            let placed = mcp_load_model_or_parts(&args)?;
             let rep = check_model(atlas, &placed, tol);
             Ok(serde_json::to_string(&rep)?)
+        }
+        "free_connectors" => {
+            let placed = mcp_load_model_or_parts(&args)?;
+            let query: FreeConnectorsQuery = serde_json::from_value(args)?;
+            let rep = free_connectors(atlas, &placed, &query)?;
+            Ok(serde_json::to_string(&rep)?)
+        }
+        "check_sweep" => {
+            let placed = mcp_load_model_or_parts(&args)?;
+            let query: SweepQuery = serde_json::from_value(args)?;
+            let rep = check_sweep(atlas, &placed, &query)?;
+            Ok(serde_json::to_string(&rep)?)
+        }
+        "check_mobility" => {
+            let placed = mcp_load_model_or_parts(&args)?;
+            let query: MobilityQuery = serde_json::from_value(args)?;
+            let rep = check_mobility(atlas, &placed, &query)?;
+            Ok(serde_json::to_string(&rep)?)
+        }
+        "solve_two_pins" => {
+            let query: TwoPinsQuery = serde_json::from_value(args)?;
+            Ok(serde_json::to_string(&solve_two_pins(&query)?)?)
+        }
+        "solve_pin_and_link" => {
+            let query: PinAndLinkQuery = serde_json::from_value(args)?;
+            Ok(serde_json::to_string(&solve_pin_and_link(&query)?)?)
+        }
+        "solve_ball_mount" => {
+            let query: BallMountQuery = serde_json::from_value(args)?;
+            Ok(serde_json::to_string(&solve_ball_mount(atlas, &query)?)?)
         }
         "mirror_parts" => {
             let parts: Vec<PlacedPart> =
@@ -949,5 +1423,15 @@ fn dispatch_mcp_tool(
             Ok(serde_json::to_string(&rep)?)
         }
         _ => bail!("unknown tool {name}"),
+    }
+}
+
+fn mcp_load_model_or_parts(args: &Value) -> Result<Vec<PlacedPart>> {
+    match args.get("parts") {
+        Some(parts) => Ok(serde_json::from_value(parts.clone())?),
+        None => {
+            let path = args.get("model_path").and_then(|v| v.as_str());
+            load_model(&PathBuf::from(path.context("missing model_path or parts")?))
+        }
     }
 }

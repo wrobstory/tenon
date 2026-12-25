@@ -38,11 +38,26 @@ pub enum ConnectorKind {
     Bar = 6,
     /// Holds a bar: a clip, or a hole of the same size. Not listed for hollow studs and pins.
     BarHole = 7,
-    /// Tow ball (radius 8 LDU). The big ball joints of radius 12.8 are not recognized.
+    /// Tow ball (radius 8 LDU).
     Ball = 8,
+    /// Tow ball socket (radius 8 LDU). `axis` = jaw slot axis; `arm` = outward socket mouth opening.
     BallSocket = 9,
-    /// Turning point of one half of a click hinge, with the hinge axis.
+    /// Turning point of a click hinge (`clh*`) or finger hinge (`h1`/`h2`), with the hinge axis.
     Hinge = 10,
+    /// Large Technic / Constraction ball joint (12.8 LDU or 22.9 LDU); radius stored in `arm.length()`.
+    BallLarge = 11,
+    /// Matching socket for `BallLarge`; radius stored in `arm.length()`.
+    BallLargeSocket = 12,
+    /// Meshing gear pitch circle; `half_len` = face half-width, `arm.length()` = pitch radius in LDU.
+    Gear = 13,
+    /// Technic chain link rear pin (`3711`); mates with `ChainSocket` and engages `Gear` sprockets.
+    ChainPin = 14,
+    /// Technic chain link front open clip (`3711`); mates with `ChainPin`.
+    ChainSocket = 15,
+    /// Wheel rim outer bead seat; `half_len` = rim half-width, `arm.length()` = rim outer radius.
+    WheelRim = 16,
+    /// Tyre inner bead bore; `half_len` = tyre half-width, `arm.length()` = inner bead radius.
+    Tyre = 17,
 }
 
 impl ConnectorKind {
@@ -59,6 +74,13 @@ impl ConnectorKind {
             8 => Some(Self::Ball),
             9 => Some(Self::BallSocket),
             10 => Some(Self::Hinge),
+            11 => Some(Self::BallLarge),
+            12 => Some(Self::BallLargeSocket),
+            13 => Some(Self::Gear),
+            14 => Some(Self::ChainPin),
+            15 => Some(Self::ChainSocket),
+            16 => Some(Self::WheelRim),
+            17 => Some(Self::Tyre),
             _ => None,
         }
     }
@@ -336,6 +358,7 @@ impl LDrawLibrary {
         let mut triangles = Vec::with_capacity(256);
         let mut connectors = Vec::new();
         let mut tubes: Vec<(Vec3, Vec3, bool)> = Vec::new(); // (pos, axis, is_1wide_post)
+        let mut teeth: Vec<Vec3> = Vec::new();
         let mut stack: Vec<String> = Vec::with_capacity(16);
 
         self.eval_block(
@@ -350,10 +373,13 @@ impl LDrawLibrary {
             &mut triangles,
             &mut connectors,
             &mut tubes,
+            &mut teeth,
         );
 
         // Derive physical stud-grid AntiStud receptors from underside tubes & 1x1 hollows!
         infer_antistud_receptors(&triangles, &tubes, &mut connectors);
+        // Derive clean-room gear pitch circles, giant Unimog ball, and tyre/rim coaxial seats
+        infer_gears_and_wheels(&description, &triangles, &teeth, &mut connectors);
         dedup_connectors(&mut connectors);
 
         Some(PartGeometry {
@@ -384,6 +410,7 @@ impl LDrawLibrary {
         out_tris: &mut Vec<Triangle>,
         out_conns: &mut Vec<Connector>,
         out_tubes: &mut Vec<(Vec3, Vec3, bool)>,
+        out_teeth: &mut Vec<Vec3>,
     ) {
         if stack.len() >= 18 {
             return;
@@ -399,6 +426,7 @@ impl LDrawLibrary {
             match cmd {
                 ParsedCmd::BfcCcw(ccw) => {
                     bfc_ccw = *ccw;
+                    invert_next = false;
                 }
                 ParsedCmd::BfcInvertNext => {
                     invert_next = true;
@@ -426,7 +454,14 @@ impl LDrawLibrary {
                     if !in_stud {
                         let parent = stack.last().map_or("", |n| n.rsplit('/').next().unwrap_or(n));
                         observe_primitive(
-                            base, parent, world_rot, world_pos, inward, out_conns, out_tubes,
+                            base,
+                            parent,
+                            world_rot,
+                            world_pos,
+                            inward,
+                            out_conns,
+                            out_tubes,
+                            out_teeth,
                         );
                     }
 
@@ -446,6 +481,7 @@ impl LDrawLibrary {
                                 out_tris,
                                 out_conns,
                                 out_tubes,
+                                out_teeth,
                             );
                             stack.pop();
                         }
@@ -465,6 +501,7 @@ impl LDrawLibrary {
                                     out_tris,
                                     out_conns,
                                     out_tubes,
+                                    out_teeth,
                                 );
                                 stack.pop();
                             }
@@ -547,13 +584,23 @@ impl LDrawLibrary {
     }
 }
 
+/// Parse an MPD `0 FILE <name>` directive (case-insensitive, tabs/multiple spaces allowed, UTF-8 safe).
+fn parse_mpd_file_directive(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix('0')?.trim_start();
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 5 && bytes[..4].eq_ignore_ascii_case(b"FILE") && bytes[4].is_ascii_whitespace() {
+        Some(rest[4..].trim())
+    } else {
+        None
+    }
+}
+
 /// Block-aware LDraw/MPD parser honoring preamble discard before `0 FILE` and `0 NOFILE`.
 fn parse_ldraw_text(text: &str) -> ParsedFile {
     // Detect whether this file uses MPD `0 FILE` blocks.
-    let has_mpd = text.lines().any(|l| {
-        let t = l.trim();
-        t.starts_with("0 FILE ") || t.starts_with("0 file ")
-    });
+    let has_mpd = text
+        .lines()
+        .any(|l| parse_mpd_file_directive(l.trim()).is_some());
 
     let mut blocks: FxHashMap<String, ParsedBlock> = FxHashMap::default();
     let mut root: Option<String> = None;
@@ -580,10 +627,7 @@ fn parse_ldraw_text(text: &str) -> ParsedFile {
             continue;
         }
         if has_mpd {
-            if let Some(rest) = line
-                .strip_prefix("0 FILE ")
-                .or_else(|| line.strip_prefix("0 file "))
-            {
+            if let Some(rest) = parse_mpd_file_directive(line) {
                 let name = normalize_ref(rest);
                 if root.is_none() {
                     root = Some(name.clone());
@@ -768,7 +812,19 @@ fn click_hinge_center(base: &str) -> Option<Vec3> {
     Some(Vec3::new(0.0, y, z))
 }
 
+/// Construct a vector orthogonal to unit `axis` with exact length `len` (preserves radius under rotation).
+#[inline]
+fn perp_with_len(axis: Vec3, len: f32) -> Vec3 {
+    let a = axis.normalize_or_zero();
+    if a.length_squared() < 0.5 {
+        return Vec3::new(len, 0.0, 0.0);
+    }
+    let ref_v = if a.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+    a.cross(ref_v).normalize_or_zero() * len
+}
+
 /// `parent` is the file that uses the primitive `base`.
+#[allow(clippy::too_many_arguments)]
 fn observe_primitive(
     base: &str,
     parent: &str,
@@ -777,6 +833,7 @@ fn observe_primitive(
     inward: bool,
     out_conns: &mut Vec<Connector>,
     out_tubes: &mut Vec<(Vec3, Vec3, bool)>,
+    out_teeth: &mut Vec<Vec3>,
 ) {
     if is_stud_primitive(base) {
         let axis = (rot * -Vec3::Y).normalize_or_zero();
@@ -792,6 +849,11 @@ fn observe_primitive(
         return;
     }
 
+    if base.starts_with("tooth") && base.ends_with(".dat") {
+        out_teeth.push(pos);
+        return;
+    }
+
     if let Some(center) = click_hinge_center(base) {
         out_conns.push(Connector {
             pos: rot * center + pos,
@@ -803,10 +865,90 @@ fn observe_primitive(
         return;
     }
 
+    // Brick & plate finger hinge primitives (`h1.dat` 2 fingers, `h2.dat` 3 fingers): pivot at (0, 10, 0), axis Z
+    if matches!(base, "h1.dat" | "h2.dat") {
+        let axis = rot.z_axis.normalize_or_zero();
+        if axis.length_squared() > 0.5 {
+            out_conns.push(Connector {
+                pos: rot * Vec3::new(0.0, 10.0, 0.0) + pos,
+                axis,
+                kind: ConnectorKind::Hinge,
+                half_len: 0.0,
+                arm: Vec3::ZERO,
+            });
+        }
+        return;
+    }
+
+    // Standard LDraw large ball joint subparts (12.8 LDU Constraction/Technic & 22.9 LDU Unimog)
+    match base {
+        "90617s01.dat" | "90617s02.dat" => {
+            let axis = rot.y_axis.normalize_or_zero();
+            out_conns.push(Connector {
+                pos,
+                axis: if axis.length_squared() > 0.5 { axis } else { Vec3::Y },
+                kind: ConnectorKind::BallLarge,
+                half_len: 0.0,
+                arm: perp_with_len(axis, 12.8),
+            });
+            return;
+        }
+        "32174s01.dat" | "50898s01.dat" | "50898s02.dat" => {
+            let axis = rot.y_axis.normalize_or_zero();
+            out_conns.push(Connector {
+                pos,
+                axis: if axis.length_squared() > 0.5 { axis } else { Vec3::Y },
+                kind: ConnectorKind::BallLargeSocket,
+                half_len: 0.0,
+                arm: perp_with_len(axis, 12.8),
+            });
+            return;
+        }
+        "92013s01.dat" => {
+            let axis = rot.y_axis.normalize_or_zero();
+            out_conns.push(Connector {
+                pos: rot * Vec3::new(36.5, 10.0, 0.0) + pos,
+                axis: if axis.length_squared() > 0.5 { axis } else { Vec3::Y },
+                kind: ConnectorKind::BallLargeSocket,
+                half_len: 0.0,
+                arm: perp_with_len(axis, 12.8),
+            });
+            return;
+        }
+        "92911s01.dat" => {
+            let axis = rot.z_axis.normalize_or_zero();
+            out_conns.push(Connector {
+                pos,
+                axis: if axis.length_squared() > 0.5 { axis } else { Vec3::Z },
+                kind: ConnectorKind::BallLargeSocket,
+                half_len: 0.0,
+                arm: perp_with_len(axis, 22.9),
+            });
+            return;
+        }
+        _ => {}
+    }
+
     let near = |v: Vec3, r: f32| (v.length() - r).abs() < 0.15;
+    let near_tol = |v: Vec3, r: f32, tol: f32| (v.length() - r).abs() <= tol;
     let has_radius = |r: f32| near(rot.x_axis, r) && near(rot.z_axis, r);
     if base == "8-8sphe.dat" && !inward && has_radius(8.0) && near(rot.y_axis, 8.0) {
         out_conns.push(Connector { pos, axis: Vec3::Y, kind: ConnectorKind::Ball, half_len: 0.0, arm: Vec3::ZERO });
+        return;
+    }
+    if base.ends_with("sphe.dat")
+        && near_tol(rot.x_axis, 12.8, 0.45)
+        && near_tol(rot.y_axis, 12.8, 0.45)
+        && near_tol(rot.z_axis, 12.8, 0.45)
+    {
+        let axis = rot.y_axis.normalize_or_zero();
+        out_conns.push(Connector {
+            pos,
+            axis: if axis.length_squared() > 0.5 { axis } else { Vec3::Y },
+            kind: if inward { ConnectorKind::BallLargeSocket } else { ConnectorKind::BallLarge },
+            half_len: 0.0,
+            arm: perp_with_len(axis, 12.8),
+        });
         return;
     }
 
@@ -821,6 +963,7 @@ fn observe_primitive(
                 half_len: half.length(),
                 arm: match kind {
                     ConnectorKind::Axle | ConnectorKind::AxleHole => rot.x_axis.normalize_or_zero(),
+                    ConnectorKind::BallSocket => (-rot.z_axis).normalize_or_zero(),
                     _ => Vec3::ZERO,
                 },
             });
@@ -866,19 +1009,259 @@ fn observe_primitive(
         _ if base.starts_with("connectcollar") => segment(ConnectorKind::Pin, 0.0, 7.0),
         "connectslit1.dat" => segment(ConnectorKind::Pin, -9.0, 9.0),
         _ if is_pin_primitive(base) => segment(ConnectorKind::Pin, -20.0, 0.0),
-        // Bars, clips and holes for bars, and round sockets for tow balls have no primitive of their own
+        // Bars, clips, brick hinge trunnions (`3937`/`3938`), chain link clips/pins (`3711`),
+        // and round ball sockets without a dedicated primitive
         _ if !["stud", "connect", "confric"].iter().any(|p| parent.starts_with(p)) => {
             let share = cylinder_share(base).unwrap_or(0.0);
             if has_radius(4.0) && inward && share > 0.3 && len >= 3.0 {
                 segment(ConnectorKind::BarHole, 0.0, 1.0);
-            } else if has_radius(4.0) && !inward && share >= 0.75 && len >= 8.0 {
+            } else if has_radius(4.0) && !inward && share >= 0.75 && len >= 3.8 {
                 segment(ConnectorKind::Bar, 0.0, 1.0);
             } else if has_radius(8.0) && inward && share > 0.3 && len >= 8.0 {
                 segment(ConnectorKind::BallSocket, 0.0, 1.0);
+            } else if near_tol(rot.x_axis, 12.8, 0.45)
+                && near_tol(rot.z_axis, 12.8, 0.45)
+                && inward
+                && share > 0.3
+                && len >= 6.0
+            {
+                let axis = rot.y_axis.normalize_or_zero();
+                let mid = pos + rot.y_axis * 0.5;
+                out_conns.push(Connector {
+                    pos: mid,
+                    axis: if axis.length_squared() > 0.5 { axis } else { Vec3::Y },
+                    kind: ConnectorKind::BallLargeSocket,
+                    half_len: 0.0,
+                    arm: perp_with_len(axis, 12.8),
+                });
+            } else if near_tol(rot.x_axis, 1.5, 0.15)
+                && near_tol(rot.z_axis, 1.5, 0.15)
+                && len >= 2.0
+            {
+                if inward && share >= 0.5 {
+                    segment(ConnectorKind::ChainSocket, 0.0, 1.0);
+                } else if !inward && share >= 0.75 {
+                    segment(ConnectorKind::ChainPin, 0.0, 1.0);
+                }
             }
         }
         _ => {}
     }
+}
+
+/// Derive clean-room gear pitch circles (from `tooth*.dat` rings or LDraw `Gear N Tooth` hubs),
+/// giant 2.25-stud ball joints (`92910`), and coaxial `WheelRim`/`Tyre` seats from LDraw geometry.
+fn infer_gears_and_wheels(
+    description: &str,
+    tris: &[Triangle],
+    teeth: &[Vec3],
+    conns: &mut Vec<Connector>,
+) {
+    if tris.is_empty() {
+        return;
+    }
+
+    // 1. Gear pitch circle from `tooth*.dat` primitives (deduplicated within 1.5 LDU so
+    //    parts that assemble each tooth from two half-tooth primitives do not double-count!)
+    let mut unique_teeth: Vec<Vec3> = Vec::with_capacity(teeth.len());
+    for &t in teeth {
+        if !unique_teeth.iter().any(|&u| u.distance_squared(t) < 2.25) {
+            unique_teeth.push(t);
+        }
+    }
+    let mut emitted_gear = false;
+    if unique_teeth.len() >= 6 {
+        let teeth = &unique_teeth;
+        let n = teeth.len() as f32;
+        let center = teeth.iter().copied().sum::<Vec3>() / n;
+        let mut best_axis = Vec3::ZERO;
+        let mut best_len2 = 0.0f32;
+        let v0 = teeth[0] - center;
+        for &p in &teeth[1..] {
+            let cross = v0.cross(p - center);
+            let l2 = cross.length_squared();
+            if l2 > best_len2 {
+                best_len2 = l2;
+                best_axis = cross;
+            }
+        }
+        if best_len2 > 1e-4 {
+            let axis = best_axis.normalize();
+            let max_plane_err = teeth
+                .iter()
+                .map(|&p| (p - center).dot(axis).abs())
+                .fold(0.0f32, f32::max);
+            let radii: Vec<f32> = teeth
+                .iter()
+                .map(|&p| {
+                    let d = p - center;
+                    (d - d.dot(axis) * axis).length()
+                })
+                .collect();
+            let r_mean = radii.iter().sum::<f32>() / n;
+            let r_spread = radii
+                .iter()
+                .map(|&r| (r - r_mean).abs())
+                .fold(0.0f32, f32::max);
+            if max_plane_err <= 6.0 && r_mean >= 4.0 && r_spread <= 3.0 {
+                // Standard LEGO Technic gear module: pitch_radius = teeth * 1.25 LDU
+                let r_mod = n * 1.25;
+                let pitch_r = if (r_mod - r_mean).abs() <= 6.5 {
+                    r_mod
+                } else {
+                    r_mean + 3.0
+                };
+                conns.push(Connector {
+                    pos: center,
+                    axis,
+                    kind: ConnectorKind::Gear,
+                    half_len: 5.0,
+                    arm: perp_with_len(axis, pitch_r),
+                });
+                emitted_gear = true;
+            }
+        }
+    }
+
+    let desc_lc = description.to_ascii_lowercase();
+
+    // 1b. Gears without `tooth*.dat` (e.g. reinforced/bevel gears like `94925`, `6589`)
+    if !emitted_gear && desc_lc.contains("gear") && desc_lc.contains("tooth") {
+        if let Some(n_teeth) = parse_tooth_count(&desc_lc) {
+            let mut bmin = Vec3::splat(f32::INFINITY);
+            let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+            for t in tris {
+                bmin = bmin.min(t.v0).min(t.v1).min(t.v2);
+                bmax = bmax.max(t.v0).max(t.v1).max(t.v2);
+            }
+            let bcenter = 0.5 * (bmin + bmax);
+            // Pick the hub axle/pin hole closest to the part's geometric center
+            if let Some(hub) = conns
+                .iter()
+                .filter(|c| matches!(c.kind, ConnectorKind::AxleHole | ConnectorKind::PinHole))
+                .min_by(|a, b| {
+                    a.pos
+                        .distance_squared(bcenter)
+                        .total_cmp(&b.pos.distance_squared(bcenter))
+                })
+                .copied()
+            {
+                let pitch_r = (n_teeth as f32) * 1.25;
+                conns.push(Connector {
+                    pos: hub.pos,
+                    axis: hub.axis,
+                    kind: ConnectorKind::Gear,
+                    half_len: hub.half_len.clamp(3.0, 10.0),
+                    arm: perp_with_len(hub.axis, pitch_r),
+                });
+            }
+        }
+    }
+
+    // 2. Giant 2.25-stud Unimog ball (`92910`) drawn as raw triangles around origin
+    if desc_lc.contains("ball joint")
+        && desc_lc.contains("2.25")
+        && !desc_lc.contains("socket")
+        && !conns.iter().any(|c| c.kind == ConnectorKind::BallLarge)
+    {
+        conns.push(Connector {
+            pos: Vec3::ZERO,
+            axis: Vec3::Z,
+            kind: ConnectorKind::BallLarge,
+            half_len: 0.0,
+            arm: perp_with_len(Vec3::Z, 22.9),
+        });
+    }
+
+    // 3. Coaxial WheelRim and Tyre bead seats
+    let is_tyre = desc_lc.starts_with("tyre")
+        || desc_lc.starts_with("tire")
+        || desc_lc.contains(" tyre ")
+        || desc_lc.contains(" tire ");
+    let is_wheel_rim = !is_tyre
+        && (desc_lc.starts_with("wheel ") || desc_lc.contains("wheel rim"))
+        && !desc_lc.contains("steering wheel")
+        && !desc_lc.contains("wheel arch")
+        && !desc_lc.contains("wheel holder")
+        && !desc_lc.contains("wheel hub")
+        && !desc_lc.contains("wheelbarrow");
+
+    if is_tyre || is_wheel_rim {
+        let mut bmin = Vec3::splat(f32::INFINITY);
+        let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+        for t in tris {
+            bmin = bmin.min(t.v0).min(t.v1).min(t.v2);
+            bmax = bmax.max(t.v0).max(t.v1).max(t.v2);
+        }
+        let ext = bmax - bmin;
+        let center = 0.5 * (bmin + bmax);
+        // Pick symmetry axis where the other two bounding-box extents are nearly equal
+        let sym_axis = |k: usize| -> Option<(Vec3, f32, f32)> {
+            let a = (k + 1) % 3;
+            let b = (k + 2) % 3;
+            let d = ext[a].max(ext[b]);
+            if d < 16.0 || (ext[a] - ext[b]).abs() > 0.08 * d {
+                return None;
+            }
+            let mut ax = Vec3::ZERO;
+            ax[k] = 1.0;
+            Some((ax, 0.5 * ext[k], 0.5 * d))
+        };
+        let hub_axis = conns
+            .iter()
+            .find(|c| matches!(c.kind, ConnectorKind::AxleHole | ConnectorKind::PinHole))
+            .map(|c| c.axis);
+        let chosen = (0..3)
+            .filter_map(sym_axis)
+            .max_by(|(ax1, _, r1), (ax2, _, r2)| {
+                let b1 = hub_axis.is_some_and(|h| h.dot(*ax1).abs() > 0.95) as u8;
+                let b2 = hub_axis.is_some_and(|h| h.dot(*ax2).abs() > 0.95) as u8;
+                b1.cmp(&b2).then_with(|| r1.total_cmp(r2))
+            });
+        if let Some((axis, half_len, outer_r)) = chosen {
+            if is_wheel_rim {
+                conns.push(Connector {
+                    pos: center,
+                    axis,
+                    kind: ConnectorKind::WheelRim,
+                    half_len: half_len.max(2.0),
+                    arm: perp_with_len(axis, outer_r),
+                });
+            } else {
+                // Inner bead radius of the tyre: minimum radial distance of bore vertices
+                let mut r_in = outer_r;
+                for t in tris {
+                    for v in [t.v0, t.v1, t.v2] {
+                        let d = v - center;
+                        let along = d.dot(axis).abs();
+                        if along <= half_len + 0.5 {
+                            let rad = (d - d.dot(axis) * axis).length();
+                            if rad >= 4.0 && rad < r_in {
+                                r_in = rad;
+                            }
+                        }
+                    }
+                }
+                if r_in < outer_r - 1.5 {
+                    conns.push(Connector {
+                        pos: center,
+                        axis,
+                        kind: ConnectorKind::Tyre,
+                        half_len: half_len.max(2.0),
+                        arm: perp_with_len(axis, r_in),
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn parse_tooth_count(desc_lc: &str) -> Option<u32> {
+    let idx = desc_lc.find("tooth")?;
+    let before = desc_lc[..idx].trim_end();
+    let tok = before.split_whitespace().last()?;
+    let n: u32 = tok.parse().ok()?;
+    (4..=160).contains(&n).then_some(n)
 }
 
 /// Derive physical underside AntiStud receptors on the 20-LDU stud lattice from tube primitives
@@ -1007,9 +1390,38 @@ fn dedup_connectors(conns: &mut Vec<Connector>) {
         if c.half_len == 0.0 {
             let same = |k: &Connector| {
                 let d = k.axis.dot(c.axis);
+                let signed = matches!(c.kind, ConnectorKind::Stud | ConnectorKind::AntiStud);
+                let same_radius = match c.kind {
+                    ConnectorKind::BallLarge | ConnectorKind::BallLargeSocket => {
+                        (k.arm.length() - c.arm.length()).abs() < 1.0
+                    }
+                    _ => true,
+                };
                 k.kind == c.kind
+                    && same_radius
                     && k.pos.distance_squared(c.pos) < 2.25
-                    && (d > 0.96 || c.kind == ConnectorKind::Hinge && d < -0.96)
+                    && if signed {
+                        d > 0.96
+                    } else if matches!(
+                        c.kind,
+                        ConnectorKind::Ball | ConnectorKind::BallLarge | ConnectorKind::BallLargeSocket
+                    ) {
+                        true
+                    } else {
+                        d.abs() > 0.96
+                    }
+            };
+            if !kept.iter().any(same) {
+                kept.push(c);
+            }
+            continue;
+        }
+        if matches!(c.kind, ConnectorKind::Gear | ConnectorKind::WheelRim | ConnectorKind::Tyre) {
+            let same = |k: &Connector| {
+                k.kind == c.kind
+                    && k.pos.distance_squared(c.pos) < 4.0
+                    && k.axis.dot(c.axis).abs() > 0.96
+                    && (k.arm.length() - c.arm.length()).abs() < 2.0
             };
             if !kept.iter().any(same) {
                 kept.push(c);
@@ -1188,6 +1600,8 @@ pub fn load_model(path: &Path) -> Result<Vec<PlacedPart>> {
     load_model_str(&text)
 }
 
+const MAX_MODEL_PARTS: usize = 250_000;
+
 /// Parse an `.ldr` / `.mpd` model from text.
 pub fn load_model_str(text: &str) -> Result<Vec<PlacedPart>> {
     let parsed = parse_ldraw_text(text);
@@ -1201,7 +1615,7 @@ pub fn load_model_str(text: &str) -> Result<Vec<PlacedPart>> {
         16,
         &mut stack,
         &mut out,
-    );
+    )?;
     Ok(out)
 }
 
@@ -1213,12 +1627,12 @@ fn walk_model_parsed(
     parent_col: i32,
     stack: &mut Vec<String>,
     out: &mut Vec<PlacedPart>,
-) {
+) -> Result<()> {
     if stack.len() >= 18 {
-        return;
+        return Ok(());
     }
     let Some(block) = parsed.blocks.get(block_name) else {
-        return;
+        return Ok(());
     };
     for cmd in &block.cmds {
         let ParsedCmd::Subfile {
@@ -1237,11 +1651,18 @@ fn walk_model_parsed(
         // Expand embedded submodels, also ones called `.dat`, but not embedded parts
         let block = parsed.blocks.get(name);
         let embedded_part = name.ends_with(".dat") && block.is_some_and(|b| b.is_part);
-        if block.is_some() && !embedded_part && !stack.iter().any(|s| s == name) {
+        if block.is_some() && !embedded_part {
+            // Skip cyclic submodel self-references cleanly rather than emitting a bogus part
+            if stack.iter().any(|s| s == name) {
+                continue;
+            }
             stack.push(name.clone());
-            walk_model_parsed(parsed, name, world_rot, world_pos, col, stack, out);
+            walk_model_parsed(parsed, name, world_rot, world_pos, col, stack, out)?;
             stack.pop();
         } else {
+            if out.len() >= MAX_MODEL_PARTS {
+                bail!("model expansion exceeded safety limit of {MAX_MODEL_PARTS} placed parts");
+            }
             let mut part_id = name.rsplit('/').next().unwrap_or(name).trim_end_matches(".dat");
             // Official models call the parts they carry `42130 - 60483.dat`
             if let Some((set, id)) = part_id.split_once(" - ")
@@ -1261,6 +1682,7 @@ fn walk_model_parsed(
             });
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1274,6 +1696,10 @@ mod tests {
 
         let with_nofile = "0 FILE main.ldr\n1 16 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n0 NOFILE\n1 16 0 -24 0 1 0 0 0 1 0 0 0 1 3001.dat\n";
         assert_eq!(load_model_str(with_nofile).unwrap().len(), 1);
+
+        // Multi-byte UTF-8 characters inside `0 ...` comments must never panic on byte-index slicing
+        let utf8_comment = "0 a\u{FFFD}b\n0\tFile main.ldr\n1 16 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n";
+        assert_eq!(load_model_str(utf8_comment).unwrap().len(), 1);
     }
 
     #[test]
@@ -1318,10 +1744,10 @@ mod tests {
         let antistuds = |bottom: f32, tubes: &[(&str, f32, f32)]| {
             let (lo, hi) = (Vec3::new(-30.0, 0.0, -20.0), Vec3::new(30.0, bottom, 20.0));
             let solid = Triangle { v0: lo, v1: hi, v2: lo, color: 16, is_stud: false };
-            let (mut conns, mut found) = (Vec::new(), Vec::new());
+            let (mut conns, mut found, mut teeth) = (Vec::new(), Vec::new(), Vec::new());
             for &(base, y, scale) in tubes {
                 let rot = Mat3::from_diagonal(Vec3::new(1.0, scale, 1.0));
-                observe_primitive(base, "", rot, Vec3::Y * y, false, &mut conns, &mut found);
+                observe_primitive(base, "", rot, Vec3::Y * y, false, &mut conns, &mut found, &mut teeth);
             }
             infer_antistud_receptors(&[solid], &found, &mut conns);
             dedup_connectors(&mut conns);
