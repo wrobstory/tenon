@@ -1,9 +1,9 @@
-//! Offline parallel builder for `parts.atlas` v4 (atomic temp-file publish, compact 16B skins,
+//! Offline parallel builder for `parts.atlas` v5 (atomic temp-file publish, compact 16B skins,
 //! solid boxes, scale-aware normal-checked symmetry, and fixed Fourier descriptors).
 
 use crate::{
     ATLAS_MAGIC, ATLAS_VERSION, AtlasHeader, COARSE_POINTS_PER_PART, ConnectorRecord,
-    FINE_POINTS_PER_PART, FLAG_HAS_COLORS, FLAG_HAS_MIRRORS, FLAG_LITTLE_ENDIAN, OUTLINE_FOURIER_BINS, OutlineView,
+    FINE_POINTS_PER_PART, FLAG_HAS_COLORS, FLAG_LITTLE_ENDIAN, OUTLINE_FOURIER_BINS, OutlineView,
     PART_LOOKUP_ONLY, PartRecord, Reflection, SkinPoint, SolidBox, encode_oct_normal,
 };
 use crate::solid::solid_boxes;
@@ -234,7 +234,7 @@ pub fn build_atlas<P: AsRef<Path>>(
     let color_ovf_off = cursor;
     let total_size = align64(cursor + (color_ovf.len() * std::mem::size_of::<u16>()) as u64);
 
-    let mut flags = FLAG_LITTLE_ENDIAN | FLAG_HAS_MIRRORS;
+    let mut flags = FLAG_LITTLE_ENDIAN;
     if rebrickable.is_some_and(|r| !r.is_empty()) {
         flags |= FLAG_HAS_COLORS;
     }
@@ -461,20 +461,19 @@ fn bake_part(
     })
 }
 
-/// `sym_flags` bits naming the mirror image of a part without a mirror plane: another part, or itself
-/// turned. Tries the parts of the same size and area in every orientation in which the boxes match.
+/// `sym_flags` bits naming the mirror image of a part: itself, turned or not, or another part. Tries the
+/// parts of the same size and area in every orientation in which the boxes match. Studs, pins and holes
+/// have to end up in the right places first, then as much of the skin as possible: a left door is almost
+/// its own mirror image when stood on its head, but the right door is a better one.
 fn find_mirror_image(lib: &LDrawLibrary, baked: &[BakedPart], idx: usize) -> u32 {
     let part = &baked[idx];
-    if part.sym_flags & 0b111 != 0 {
-        return 0;
-    }
     let size = |p: &BakedPart| Vec3::from_array(p.bbox_max) - Vec3::from_array(p.bbox_min);
     let center = |p: &BakedPart| 0.5 * (Vec3::from_array(p.bbox_max) + Vec3::from_array(p.bbox_min));
-    let mut best: Option<(usize, u32)> = None;
-    for (j, other) in baked.iter().enumerate() {
-        if (other.sym_flags & PART_LOOKUP_ONLY != 0 && j != idx)
-            || other.sym_flags & 0b111 != 0
-            || (other.max_extent - part.max_extent).abs() > 1.0
+    let mut best: Option<((usize, usize), u32)> = None;
+    let others = (0..baked.len()).filter(|&j| j != idx && baked[j].sym_flags & PART_LOOKUP_ONLY == 0);
+    for j in std::iter::once(idx).chain(others) {
+        let other = &baked[j];
+        if (other.max_extent - part.max_extent).abs() > 1.0
             || (other.mid_extent - part.mid_extent).abs() > 1.0
             || (other.total_area / part.total_area - 1.0).abs() > 0.03
         {
@@ -496,16 +495,45 @@ fn find_mirror_image(lib: &LDrawLibrary, baked: &[BakedPart], idx: usize) -> u32
                 continue;
             }
             let map = |p: Vec3| m * (p - center(part)) + center(other);
-            let limit = best.map_or(MAX_MIRROR_MISSES, |(n, _)| n - 1);
-            if let Some(n) = count_misses(&part.fine, &tris, map, m, 1.0, limit) {
-                best = Some((n, (j as u32 + 1) << 11 | s.0 << 5));
-                if n == 0 {
-                    return best.map_or(0, |(_, bits)| bits);
-                }
+            // The part's own mirror planes, found with a wider tolerance, always count
+            let plane = j == idx && s.0.is_power_of_two() && part.sym_flags & 0b111 & s.0 != 0;
+            if !plane && count_misses(&part.fine, &tris, map, m, 1.0, MAX_MIRROR_MISSES).is_none() {
+                continue;
             }
+            let misses = count_misses(&part.fine, &tris, map, m, 0.25, usize::MAX).unwrap_or(usize::MAX);
+            let rank = (connectors_off(&part.connectors, &other.connectors, map, m), misses);
+            if best.is_none_or(|(b, _)| rank < b) {
+                best = Some((rank, (j as u32 + 1) << 11 | s.0 << 5));
+            }
+        }
+        // Symmetric up to a few samples: no other part can be meant
+        if j == idx && best.is_some_and(|((off, misses), _)| off == 0 && misses <= 5) {
+            break;
         }
     }
     best.map_or(0, |(_, bits)| bits)
+}
+
+/// How many connectors of `a`, moved by `map`, have no counterpart in `b`.
+fn connectors_off(
+    a: &[ConnectorRecord],
+    b: &[ConnectorRecord],
+    map: impl Fn(Vec3) -> Vec3,
+    turn: Mat3,
+) -> usize {
+    a.iter()
+        .filter(|c| {
+            let (pos, axis) = (map(Vec3::from_array(c.pos)), turn * Vec3::from_array(c.axis));
+            !b.iter().any(|d| {
+                // Studs and anti-studs have a direction, the ends of a hole are alike
+                let cos = axis.dot(Vec3::from_array(d.axis));
+                c.kind == d.kind
+                    && pos.distance(Vec3::from_array(d.pos)) < 1.5
+                    && (c.half_len - d.half_len).abs() < 1.5
+                    && if c.half_len == 0.0 { cos > 0.95 } else { cos.abs() > 0.95 }
+            })
+        })
+        .count()
 }
 
 /// How many of about 256 skin samples, moved by `map`, are not on the triangles (within `tol` and with

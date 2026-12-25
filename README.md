@@ -24,7 +24,7 @@ Tenon replaces minutes-long brute-force Python/SciPy part-search and collision s
 ```mermaid
 flowchart LR
     LD["LDraw .dat/.ldr/.mpd + Rebrickable CSV"] --> LDraw["tenon-ldraw (cached parser & clean-room connectors)"]
-    LDraw --> Atlas["tenon-atlas (atomic parts.atlas v4 mmap)"]
+    LDraw --> Atlas["tenon-atlas (atomic parts.atlas v5 mmap)"]
     Atlas --> Core["tenon-core (SurfaceGrid EDT, coset dedup, ComputeBackend)"]
     Core --> Metal["tenon-metal (Apple Silicon 32-lane lockstep MSL)"]
     Core --> Cpu["tenon-cpu (Rayon, 2D outline IoU, SAT check)"]
@@ -36,7 +36,7 @@ flowchart LR
 | Crate | Purpose |
 |---|---|
 | [`crates/tenon-ldraw`](crates/tenon-ldraw) | Cached parallel LDraw `.dat`/`.ldr`/`.mpd` parser, Rebrickable color-availability loader, clean-room connector extractor |
-| [`crates/tenon-atlas`](crates/tenon-atlas) | Offline atomic-publish compiler & validated zero-copy `mmap` catalog (`TNAT` v4, 16-byte octahedral skin points) |
+| [`crates/tenon-atlas`](crates/tenon-atlas) | Offline atomic-publish compiler & validated zero-copy `mmap` catalog (`TNAT` v5, 16-byte octahedral skin points) |
 | [`crates/tenon-core`](crates/tenon-core) | `ComputeBackend` trait, shared search pipeline, $O(N_{\text{voxels}})$ 3-pass separable Voronoi `SurfaceGrid`, rotation-coset deduplication |
 | [`crates/tenon-cpu`](crates/tenon-cpu) | Portable Rayon backend, hierarchical unclipped 2D silhouette matcher, sweep-and-prune OBB SAT + directional 1:1 connector verification |
 | [`crates/tenon-metal`](crates/tenon-metal) | Native Apple Silicon Metal GPU backend (`objc2-metal`; compiles as an unavailable stub on non-Apple OSes) |
@@ -156,7 +156,7 @@ with Engine("parts.atlas", backend="auto", threads=4) as eng:
 
 - **[`AGENTS.md`](AGENTS.md)** — Authoritative guide for AI coding/design agents using Tenon (golden rules, coordinate conventions, MCP recipes, and contributor workflow).
 - **[`CLAUDE.md`](CLAUDE.md)** — Claude Code / Claude Desktop MCP setup and fast LEGO design loop.
-- **[`docs/architecture.md`](docs/architecture.md)** — Binary `parts.atlas` v4 format, Voronoi EDT, Metal 32-lane lockstep kernels, clean-room connectors, and implementing custom backends (Vulkan/`wgpu`/CUDA).
+- **[`docs/architecture.md`](docs/architecture.md)** — Binary `parts.atlas` v5 format, Voronoi EDT, Metal 32-lane lockstep kernels, clean-room connectors, and implementing custom backends (Vulkan/`wgpu`/CUDA).
 - **[`docs/laminate.md`](docs/laminate.md)** — Laminate `.lam`/`.lay` kernels, `@grad` differentiable multi-part assembly optimizer, and `lam check -all -grad -backend all` verification.
 - **[`docs/mcp-and-python.md`](docs/mcp-and-python.md)** — Complete MCP JSON-RPC 2.0 tool schemas, Python NumPy wrapper API, and C-ABI v2 (`libtenon`) reference.
 

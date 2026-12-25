@@ -1308,9 +1308,6 @@ pub fn mirror_parts(atlas: &Atlas, parts: &[PlacedPart]) -> Result<Vec<Option<Pl
                 bail!("part {} is not in the atlas", p.part_id);
             };
             let m = atlas.mirrored(idx, row_major_to_mat3(p.rot), Vec3::from_array(p.pos));
-            if m.is_none() && !atlas.has_mirrors() {
-                bail!("this atlas does not know mirror images; rebuild it with `tenon build-atlas`");
-            }
             Ok(m.map(|(i, rot, pos)| PlacedPart {
                 part_id: if i == idx { p.part_id.clone() } else { atlas.part_id(i).to_string() },
                 color: p.color,
@@ -1476,9 +1473,6 @@ pub trait ComputeBackend: Send + Sync {
             query.to_mut().max_shift = 0.0;
         }
         let query = query.as_ref();
-        if query.mirrorable && !atlas.has_mirrors() {
-            bail!("this atlas does not know mirror images; rebuild it with `tenon build-atlas`");
-        }
         let candidates = filter_candidates(atlas, query)?;
         let obstacles: Vec<PlacedSolid> = query
             .obstacles

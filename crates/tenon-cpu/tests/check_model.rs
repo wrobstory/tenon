@@ -248,7 +248,19 @@ fn test_mirror_image_of_a_part_without_a_mirror_plane() {
     let left = prism(&|p| p);
     let right = prism(&|[x, y, z]| [z, y, x]);
     let alone = prism(&|[x, y, z]| [2.0 * x, y, z]);
-    for (id, text) in [("9000", left), ("9001", right), ("9002", alone)] {
+    // A bar along X with a small knob at one end: nearly the same from both ends, but not quite
+    let lying = |text: String| -> String {
+        let swap = |l: &str| {
+            let mut w: Vec<&str> = l.split(' ').collect();
+            for k in (2..w.len()).step_by(3) {
+                w.swap(k, k + 1);
+            }
+            w.join(" ") + "\n"
+        };
+        text.lines().map(swap).collect()
+    };
+    let bar = lying(walls(12.0) + &frame(12.0, 3.0, 0.0) + &frame(12.0, 0.0, 40.0) + &frame(3.0, 0.0, -1.5));
+    for (id, text) in [("9000", left), ("9001", right), ("9002", alone), ("9003", bar)] {
         fs::write(dir.join(format!("parts/{id}.dat")), format!("0 Prism\n{text}")).unwrap();
     }
     let path = dir.join("test.atlas");
@@ -283,8 +295,13 @@ fn test_mirror_image_of_a_part_without_a_mirror_plane() {
         assert_eq!(back.part_id, from);
         assert!(back.pos.iter().zip(part(from).pos).all(|(a, b)| (a - b).abs() < 0.01), "{:?}", back.pos);
     }
+    // The knob, at the low end, points to the other side in the mirror
+    let knob = PlacedPart { pos: [50.0, 0.0, 0.0], rot: at("9003", 0.0).rot, ..part("9003") };
+    assert!(atlas.parts()[atlas.part_index("9003").unwrap()].is_symmetric_axis(0));
+    let m = mirror_parts(&atlas, &[knob]).unwrap().remove(0).unwrap();
+    assert!(m.rot[0][0] < -0.99 && (m.pos[0] + 50.0).abs() < 0.01, "{m:?}");
     let query = SurfaceQuery { min_extent: 0.0, min_coarse_good: 0.0, mirrorable: true, ..Default::default() };
-    assert_eq!(filter_candidates(&atlas, &query).unwrap().len(), 2);
+    assert_eq!(filter_candidates(&atlas, &query).unwrap().len(), 3);
     fs::remove_dir_all(&dir).unwrap();
 }
 

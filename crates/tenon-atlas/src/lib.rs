@@ -1,4 +1,4 @@
-//! Zero-copy memory-mapped binary part atlas (`parts.atlas` v4).
+//! Zero-copy memory-mapped binary part atlas (`parts.atlas` v5).
 //!
 //! Compiles an LDraw library (+ optional Rebrickable color availability) once into a single
 //! 64-byte-aligned binary file published atomically via temp-file rename (safe against live
@@ -22,7 +22,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const ATLAS_MAGIC: [u8; 4] = *b"TNAT";
-pub const ATLAS_VERSION: u32 = 4;
+pub const ATLAS_VERSION: u32 = 5;
 pub const COARSE_POINTS_PER_PART: usize = 64;
 /// 256 is too few: on large parts the score is then off by up to 25%, and because the search keeps the
 /// best of thousands, lucky samples rise to the top.
@@ -34,9 +34,6 @@ pub const OUTLINE_VIEWS_PER_PART: usize = 3;
 pub const FLAG_HAS_COLORS: u32 = 1 << 0;
 /// Header flag: little-endian encoding (current standard format).
 pub const FLAG_LITTLE_ENDIAN: u32 = 1 << 1;
-
-/// Header flag: parts without a mirror plane know which part is their mirror image, if there is one.
-pub const FLAG_HAS_MIRRORS: u32 = 1 << 2;
 
 /// `PartRecord::sym_flags` bit: renamed part, subpart or very large part. Found by its name, left out of searches.
 pub const PART_LOOKUP_ONLY: u32 = 1 << 4;
@@ -162,7 +159,7 @@ pub struct PartRecord {
     /// Bits 0..2: mirror-symmetric across local X, Y, Z center planes (scale-aware + normal-checked).
     /// Bit 3: BFC-certified part. Bit 4: [`PART_LOOKUP_ONLY`].
     /// Bits 5..11 and 11..32: [`Reflection`] and 1 + index of the part that looks like this one in a
-    /// mirror, for parts without a mirror plane; 0 if there is none.
+    /// mirror, often itself; 0 if there is none.
     pub sym_flags: u32,
 }
 
@@ -567,21 +564,10 @@ impl Atlas {
         &self.collision_boxes()[p.box_off as usize..(p.box_off + p.box_len) as usize]
     }
 
-    /// False for atlases built before mirror images were recorded: then only parts with a mirror plane
-    /// have one.
-    pub fn has_mirrors(&self) -> bool {
-        self.header.flags & FLAG_HAS_MIRRORS != 0
-    }
-
     /// The part that looks like part `idx` in a mirror, and the reflection from this part's axes to
     /// that part's. Both are taken around the centers of the bounding boxes.
     pub fn mirror_image(&self, idx: usize) -> Option<(usize, Mat3)> {
         let p = &self.parts()[idx];
-        if let Some(axis) = (0..3).find(|&k| p.is_symmetric_axis(k)) {
-            let mut d = Vec3::ONE;
-            d[axis] = -1.0;
-            return Some((idx, Mat3::from_diagonal(d)));
-        }
         let other = (p.sym_flags >> 11).checked_sub(1)?;
         Some((other as usize, Reflection(p.sym_flags >> 5 & 63).matrix()))
     }
