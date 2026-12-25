@@ -1,13 +1,14 @@
-//! Clean-room static collision and directional 1:1 connector verification (<5 ms).
+//! Clean-room static collision and directional 1:1 connector verification .
 //!
-//! Uses stud-excluded clipped collision sub-boxes (eliminating false 3.3 LDU stud overlaps
-//! on stacked bricks!), relative-frame SAT caching per part pair, and directional one-to-one
-//! connector mating (e.g. `Stud` -Y mates with `AntiStud` +Y on the stud grid).
+//! Uses boxes cut from each part's solid volume (`tenon_atlas::solid`), so pins in holes, studs in
+//! tubes and curved shells do not count as overlaps, relative-frame SAT caching per part pair, and
+//! directional one-to-one connector mating (e.g. `Stud` -Y mates with `AntiStud` +Y on the stud grid).
 
-use tenon_atlas::Atlas;
+use tenon_atlas::{Atlas, SolidBox};
 use tenon_core::row_major_to_mat3;
 use tenon_ldraw::{ConnectorKind, PlacedPart};
 use glam::{Mat3, Vec3};
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
@@ -35,6 +36,9 @@ pub struct WorldConnector {
 pub struct ModelCheckReport {
     pub parts_checked: usize,
     pub missing_from_atlas: usize,
+    /// Names of the parts that could not be checked, each once.
+    #[serde(default)]
+    pub missing_parts: Vec<String>,
     pub collision_count: usize,
     pub mated_connectors: usize,
     pub open_connectors: usize,
@@ -55,7 +59,7 @@ struct WorldObb {
 impl WorldObb {
     fn from_local(min: Vec3, max: Vec3, rot: Mat3, pos: Vec3, shrink: f32) -> Option<Self> {
         let orig_half = 0.5 * (max - min);
-        if orig_half.x <= 0.05 && orig_half.y <= 0.05 && orig_half.z <= 0.05 {
+        if !orig_half.is_finite() || orig_half.max_element() <= 0.05 {
             return None;
         }
         // Preserve thin parts by clamping shrunk half-extent to at least 0.05 LDU
@@ -78,6 +82,59 @@ impl WorldObb {
     }
 }
 
+/// A placed part with its solid boxes, still in part coordinates.
+struct PlacedBoxes<'a> {
+    index: usize,
+    min: Vec3,
+    max: Vec3,
+    rot: Mat3,
+    pos: Vec3,
+    boxes: &'a [SolidBox],
+}
+
+/// Deepest overlap of the two parts' solid boxes after shrinking each by `shrink`, if any.
+fn overlap_depth(a: &PlacedBoxes, b: &PlacedBoxes, shrink: f32) -> Option<f32> {
+    let (lo, hi) = (a.min.max(b.min), a.max.min(b.max));
+    let in_reach = |p: &PlacedBoxes| -> Vec<WorldObb> {
+        p.boxes
+            .iter()
+            .filter_map(|x| {
+                WorldObb::from_local(x.min(), x.max(), p.rot, p.pos, shrink)
+            })
+            .filter(|o| aabb_overlap(o.aabb_min, o.aabb_max, lo, hi))
+            .collect()
+    };
+    let obbs_a = in_reach(a);
+    if obbs_a.is_empty() {
+        return None;
+    }
+    let mut obbs_b = in_reach(b);
+    obbs_b.sort_unstable_by(|p, q| p.aabb_min.x.total_cmp(&q.aabb_min.x));
+    let widest = obbs_b.iter().map(|o| o.aabb_max.x - o.aabb_min.x).fold(0.0, f32::max);
+    // Relative rotation R = A^T * B, once per part pair
+    let rel_r = a.rot.transpose() * b.rot;
+    let abs_r = Mat3::from_cols(
+        rel_r.x_axis.abs() + Vec3::splat(1e-5),
+        rel_r.y_axis.abs() + Vec3::splat(1e-5),
+        rel_r.z_axis.abs() + Vec3::splat(1e-5),
+    );
+    let mut depth = 0.0f32;
+    for oa in &obbs_a {
+        let first = obbs_b.partition_point(|o| o.aabb_min.x < oa.aabb_min.x - widest);
+        for ob in &obbs_b[first..] {
+            if ob.aabb_min.x > oa.aabb_max.x {
+                break;
+            }
+            if aabb_overlap(oa.aabb_min, oa.aabb_max, ob.aabb_min, ob.aabb_max) {
+                if let Some(d) = obb_sat_fast(oa, ob, rel_r, abs_r) {
+                    depth = depth.max(d);
+                }
+            }
+        }
+    }
+    (depth > 0.0).then_some(depth)
+}
+
 struct InternalConnector {
     part_index: usize,
     kind: ConnectorKind,
@@ -91,36 +148,34 @@ struct InternalConnector {
 pub fn check_model(atlas: &Atlas, model: &[PlacedPart], tolerance_ldu: f32) -> ModelCheckReport {
     let t0 = Instant::now();
 
-    let mut part_obbs: Vec<(Vec3, Vec3, Mat3, Vec<WorldObb>)> = Vec::with_capacity(model.len());
+    let mut placed_boxes: Vec<PlacedBoxes> = Vec::with_capacity(model.len());
     let mut conns: Vec<InternalConnector> = Vec::new();
-    let mut missing = 0usize;
+    let mut missing: Vec<String> = Vec::new();
 
     for (pi, placed) in model.iter().enumerate() {
         let rot = row_major_to_mat3(placed.rot);
         let pos = Vec3::from_array(placed.pos);
         let Some(aidx) = atlas.part_index(&placed.part_id) else {
-            missing += 1;
-            part_obbs.push((Vec3::ZERO, Vec3::ZERO, rot, Vec::new()));
+            missing.push(placed.part_id.clone());
             continue;
         };
 
-        let mut obbs = Vec::new();
-        let mut wmin = Vec3::splat(f32::INFINITY);
-        let mut wmax = Vec3::splat(f32::NEG_INFINITY);
-        for b in atlas.part_boxes(aidx) {
-            if let Some(obb) = WorldObb::from_local(
-                Vec3::from_array(b.min),
-                Vec3::from_array(b.max),
+        let boxes = atlas.part_boxes(aidx);
+        let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+        for b in boxes {
+            lo = lo.min(b.min());
+            hi = hi.max(b.max());
+        }
+        if let Some(o) = WorldObb::from_local(lo, hi, rot, pos, tolerance_ldu) {
+            placed_boxes.push(PlacedBoxes {
+                index: pi,
+                min: o.aabb_min,
+                max: o.aabb_max,
                 rot,
                 pos,
-                tolerance_ldu,
-            ) {
-                wmin = wmin.min(obb.aabb_min);
-                wmax = wmax.max(obb.aabb_max);
-                obbs.push(obb);
-            }
+                boxes,
+            });
         }
-        part_obbs.push((wmin, wmax, rot, obbs));
 
         for c in atlas.part_connectors(aidx) {
             let Some(kind) = ConnectorKind::from_u32(c.kind) else {
@@ -138,55 +193,37 @@ pub fn check_model(atlas: &Atlas, model: &[PlacedPart], tolerance_ldu: f32) -> M
         }
     }
 
-    // Sweep-and-prune along X (zero hash-set allocations, O(N log N + K)!)
-    let mut order: Vec<usize> = (0..model.len())
-        .filter(|&i| !part_obbs[i].3.is_empty())
-        .collect();
-    order.sort_unstable_by(|&a, &b| part_obbs[a].0.x.total_cmp(&part_obbs[b].0.x));
-
-    let mut collisions = Vec::new();
-    for oi in 0..order.len() {
-        let a = order[oi];
-        let (min_a, max_a, rot_a, obbs_a) = &part_obbs[a];
-        for &b in &order[oi + 1..] {
-            let (min_b, max_b, rot_b, obbs_b) = &part_obbs[b];
-            if min_b.x > max_a.x {
+    // Sweep-and-prune along X, then look closely only where two parts' bounding boxes meet
+    placed_boxes.sort_unstable_by(|a, b| a.min.x.total_cmp(&b.min.x));
+    let mut near: Vec<(usize, usize)> = Vec::new();
+    for (i, a) in placed_boxes.iter().enumerate() {
+        for (j, b) in placed_boxes.iter().enumerate().skip(i + 1) {
+            if b.min.x > a.max.x {
                 break;
             }
-            if min_a.y > max_b.y || max_a.y < min_b.y || min_a.z > max_b.z || max_a.z < min_b.z {
-                continue;
-            }
-            // Precompute relative rotation matrix R = A^T * B once per part pair!
-            let rel_r = rot_a.transpose() * *rot_b;
-            let abs_r = Mat3::from_cols(
-                rel_r.x_axis.abs() + Vec3::splat(1e-5),
-                rel_r.y_axis.abs() + Vec3::splat(1e-5),
-                rel_r.z_axis.abs() + Vec3::splat(1e-5),
-            );
-            let mut max_pen = 0.0f32;
-            for oa in obbs_a {
-                for ob in obbs_b {
-                    if aabb_overlap(oa.aabb_min, oa.aabb_max, ob.aabb_min, ob.aabb_max) {
-                        if let Some(pen) = obb_sat_fast(oa, ob, rel_r, abs_r) {
-                            if pen > max_pen {
-                                max_pen = pen;
-                            }
-                        }
-                    }
-                }
-            }
-            if max_pen > 0.0 {
-                let (ia, ib) = if a < b { (a, b) } else { (b, a) };
-                collisions.push(CollisionPair {
-                    idx_a: ia,
-                    part_a: model[ia].part_id.clone(),
-                    idx_b: ib,
-                    part_b: model[ib].part_id.clone(),
-                    min_overlap_ldu: max_pen,
-                });
+            if aabb_overlap(a.min, a.max, b.min, b.max) {
+                near.push((i, j));
             }
         }
     }
+    let mut collisions: Vec<CollisionPair> = near
+        .par_iter()
+        .filter_map(|&(i, j)| {
+            let (mut a, mut b) = (&placed_boxes[i], &placed_boxes[j]);
+            if a.index > b.index {
+                std::mem::swap(&mut a, &mut b);
+            }
+            let depth = overlap_depth(a, b, tolerance_ldu)?;
+            Some(CollisionPair {
+                idx_a: a.index,
+                part_a: model[a.index].part_id.clone(),
+                idx_b: b.index,
+                part_b: model[b.index].part_id.clone(),
+                min_overlap_ldu: depth,
+            })
+        })
+        .collect();
+    collisions.sort_unstable_by_key(|c| (c.idx_a, c.idx_b));
 
     // Spatial-hash 1:1 directional connector mating (8-LDU buckets)
     let ccell = 8.0f32;
@@ -266,9 +303,14 @@ pub fn check_model(atlas: &Atlas, model: &[PlacedPart], tolerance_ldu: f32) -> M
         .collect();
     let open_connectors = open_sockets.len();
 
+    let missing_from_atlas = missing.len();
+    missing.sort_unstable();
+    missing.dedup();
+
     ModelCheckReport {
-        parts_checked: model.len(),
-        missing_from_atlas: missing,
+        parts_checked: model.len() - missing_from_atlas,
+        missing_from_atlas,
+        missing_parts: missing,
         collision_count: collisions.len(),
         mated_connectors,
         open_connectors,

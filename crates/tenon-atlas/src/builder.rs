@@ -1,11 +1,12 @@
-//! Offline parallel builder for `parts.atlas` v2 (atomic temp-file publish, compact 16B skins,
-//! stud-excluded collision boxes, scale-aware normal-checked symmetry, and fixed Fourier descriptors).
+//! Offline parallel builder for `parts.atlas` v3 (atomic temp-file publish, compact 16B skins,
+//! solid boxes, scale-aware normal-checked symmetry, and fixed Fourier descriptors).
 
 use crate::{
     ATLAS_MAGIC, ATLAS_VERSION, AtlasHeader, COARSE_POINTS_PER_PART, ConnectorRecord,
-    FINE_POINTS_PER_PART, FLAG_HAS_COLORS, FLAG_LITTLE_ENDIAN, LocalAabb, OUTLINE_FOURIER_BINS,
+    FINE_POINTS_PER_PART, FLAG_HAS_COLORS, FLAG_LITTLE_ENDIAN, PART_LOOKUP_ONLY, SolidBox, OUTLINE_FOURIER_BINS,
     OutlineView, PartRecord, SkinPoint, encode_oct_normal,
 };
+use crate::solid::solid_boxes;
 use anyhow::{Context, Result};
 use tenon_ldraw::{LDrawLibrary, PartGeometry, RebrickableColors, Triangle};
 use bytemuck::{Pod, bytes_of, cast_slice};
@@ -67,7 +68,7 @@ struct BakedPart {
     fine: Vec<SkinPoint>,
     outlines: [OutlineView; 3],
     connectors: Vec<ConnectorRecord>,
-    boxes: Vec<LocalAabb>,
+    boxes: Vec<SolidBox>,
 }
 
 const SKIP_PATTERN: &str = concat!(
@@ -101,16 +102,21 @@ pub fn build_atlas<P: AsRef<Path>>(
     let mut baked: Vec<BakedPart> = candidate_ids
         .par_iter()
         .filter_map(|id| {
-            // Check RAW title so `~Moved to` stubs and `~`/`=`/`_` subparts are cleanly excluded!
+            // Renamed parts (`~Moved to 3023b`) and `~`/`=`/`_` subparts must not show up twice in
+            // searches, but models use them: bake them so that they can only be looked up by name.
             let raw = lib.raw_title(id)?;
-            if raw.starts_with('~') || raw.starts_with('=') || raw.starts_with('_') {
-                return None;
-            }
-            if cfg.skip_non_structural && skip_re.is_match(&raw) {
+            let title = lib.description(id)?;
+            let hidden = |t: &str| t.starts_with(['~', '=', '_']);
+            if cfg.skip_non_structural && (hidden(&title) || skip_re.is_match(&title)) {
                 return None;
             }
             let geom = lib.load_part(id)?;
-            bake_part(&geom, rebrickable, cfg, Arc::clone(&fft64))
+            let mut part = bake_part(&geom, rebrickable, cfg, Arc::clone(&fft64))?;
+            if hidden(&raw) {
+                part.desc = title;
+                part.sym_flags |= PART_LOOKUP_ONLY;
+            }
+            Some(part)
         })
         .collect();
 
@@ -122,7 +128,7 @@ pub fn build_atlas<P: AsRef<Path>>(
     let mut fine_pts: Vec<SkinPoint> = Vec::with_capacity(baked.len() * FINE_POINTS_PER_PART);
     let mut outlines: Vec<OutlineView> = Vec::with_capacity(baked.len() * 3);
     let mut conns: Vec<ConnectorRecord> = Vec::new();
-    let mut boxes: Vec<LocalAabb> = Vec::new();
+    let mut boxes: Vec<SolidBox> = Vec::new();
     let mut color_ovf: Vec<u16> = Vec::new();
 
     for bp in &baked {
@@ -213,7 +219,7 @@ pub fn build_atlas<P: AsRef<Path>>(
     cursor = align64(cursor + (conns.len() * std::mem::size_of::<ConnectorRecord>()) as u64);
 
     let boxes_off = cursor;
-    cursor = align64(cursor + (boxes.len() * std::mem::size_of::<LocalAabb>()) as u64);
+    cursor = align64(cursor + (boxes.len() * std::mem::size_of::<SolidBox>()) as u64);
 
     let color_ovf_off = cursor;
     let total_size = align64(cursor + (color_ovf.len() * std::mem::size_of::<u16>()) as u64);
@@ -418,7 +424,8 @@ fn bake_part(
         })
         .collect();
 
-    let boxes = build_collision_boxes(&valid_tris, bmin, bmax);
+    let solid_tris: Vec<[Vec3; 3]> = geom.triangles.iter().map(|t| [t.v0, t.v1, t.v2]).collect();
+    let boxes = solid_boxes(&solid_tris);
 
     let colors = rebrickable
         .map(|r| r.colors_for(&geom.part_id))
@@ -763,109 +770,6 @@ pub fn radial_fourier_descriptor(
         }
     }
     desc
-}
-
-/// Build stud-excluded tight sub-AABBs by clipping non-stud triangles to each occupied octant
-/// (prevents spanning wall triangles from blowing up octants and prevents stud tips from
-/// triggering false 3.3 LDU overlaps on normally stacked bricks!).
-fn build_collision_boxes(
-    tris: &[(&Triangle, Vec3, f32)],
-    bmin: Vec3,
-    bmax: Vec3,
-) -> Vec<LocalAabb> {
-    // Recompute non-stud bounding box so stud tips (y < 0) don't protrude into upper bricks!
-    let mut smin = Vec3::splat(f32::INFINITY);
-    let mut smax = Vec3::splat(f32::NEG_INFINITY);
-    let mut non_stud_count = 0usize;
-    for &(t, _, _) in tris {
-        if !t.is_stud {
-            non_stud_count += 1;
-            smin = smin.min(t.v0).min(t.v1).min(t.v2);
-            smax = smax.max(t.v0).max(t.v1).max(t.v2);
-        }
-    }
-    let use_all = non_stud_count == 0;
-    if use_all {
-        smin = bmin;
-        smax = bmax;
-    }
-
-    let center = 0.5 * (smin + smax);
-    let mut oct_min = [Vec3::splat(f32::INFINITY); 8];
-    let mut oct_max = [Vec3::splat(f32::NEG_INFINITY); 8];
-    let mut oct_has = [false; 8];
-
-    // Precompute each octant's spatial bounds for clipping spanning triangles
-    let oct_bounds: [(Vec3, Vec3); 8] = std::array::from_fn(|i| {
-        let lo = Vec3::new(
-            if (i & 1) == 0 { smin.x } else { center.x },
-            if (i & 2) == 0 { smin.y } else { center.y },
-            if (i & 4) == 0 { smin.z } else { center.z },
-        );
-        let hi = Vec3::new(
-            if (i & 1) == 0 { center.x } else { smax.x },
-            if (i & 2) == 0 { center.y } else { smax.y },
-            if (i & 4) == 0 { center.z } else { smax.z },
-        );
-        (lo, hi)
-    });
-
-    for &(t, _, _) in tris {
-        if !use_all && t.is_stud {
-            continue;
-        }
-        let tmin = t.v0.min(t.v1).min(t.v2);
-        let tmax = t.v0.max(t.v1).max(t.v2);
-        for i in 0..8 {
-            let (olo, ohi) = oct_bounds[i];
-            let clo = tmin.max(olo);
-            let chi = tmax.min(ohi);
-            if clo.x <= chi.x && clo.y <= chi.y && clo.z <= chi.z {
-                // Only add if the triangle centroid or a sample falls inside this octant (avoids grazing faces)
-                let c = (t.v0 + t.v1 + t.v2) * (1.0 / 3.0);
-                let in_c = c.x >= olo.x - 1e-3
-                    && c.x <= ohi.x + 1e-3
-                    && c.y >= olo.y - 1e-3
-                    && c.y <= ohi.y + 1e-3
-                    && c.z >= olo.z - 1e-3
-                    && c.z <= ohi.z + 1e-3;
-                let any_v = [t.v0, t.v1, t.v2].iter().any(|v| {
-                    v.x >= olo.x - 1e-3
-                        && v.x <= ohi.x + 1e-3
-                        && v.y >= olo.y - 1e-3
-                        && v.y <= ohi.y + 1e-3
-                        && v.z >= olo.z - 1e-3
-                        && v.z <= ohi.z + 1e-3
-                });
-                if in_c || any_v {
-                    oct_has[i] = true;
-                    oct_min[i] = oct_min[i].min(clo);
-                    oct_max[i] = oct_max[i].max(chi);
-                }
-            }
-        }
-    }
-
-    let mut out = Vec::with_capacity(8);
-    for i in 0..8 {
-        if oct_has[i] {
-            out.push(LocalAabb {
-                min: oct_min[i].to_array(),
-                _pad0: 0.0,
-                max: oct_max[i].to_array(),
-                _pad1: 0.0,
-            });
-        }
-    }
-    if out.is_empty() {
-        out.push(LocalAabb {
-            min: smin.to_array(),
-            _pad0: 0.0,
-            max: smax.to_array(),
-            _pad1: 0.0,
-        });
-    }
-    out
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {

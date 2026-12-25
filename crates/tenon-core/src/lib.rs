@@ -345,7 +345,8 @@ pub fn filter_candidates(atlas: &Atlas, query: &SurfaceQuery) -> Vec<u32> {
 
     let mut out = Vec::with_capacity(parts.len() / 2);
     for (idx, p) in parts.iter().enumerate() {
-        if p.max_extent < query.min_extent || p.max_extent > query.max_extent {
+        if p.is_lookup_only() || p.max_extent < query.min_extent || p.max_extent > query.max_extent
+        {
             continue;
         }
         if query.symmetric && p.sym_mask() == 0 {

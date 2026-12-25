@@ -14,7 +14,7 @@ use crate::ffi::{
     LamSocketPair, call_assembly_energy, call_assembly_energy_vjp,
 };
 use anyhow::{Result, bail};
-use tenon_atlas::Atlas;
+use tenon_atlas::{Atlas, SolidBox};
 use tenon_core::SurfaceGrid;
 use tenon_cpu::score_points_full;
 use glam::{DMat3, DVec3, Mat3, Vec3};
@@ -478,31 +478,24 @@ pub fn optimize_assembly_with_grids(
     }
 
     if cfg.auto_clearance && k > 1 {
-        // Generate soft center-to-center probes from atlas collision boxes
+        // Generate soft center-to-center probes from the largest solid boxes of each part
+        // ponytail: 24 per part (pairs grow with the square); thin outer details are not repelled
+        let largest = |part: usize| {
+            let b = atlas.part_boxes(part);
+            &b[..b.len().min(24)]
+        };
+        let probe = |b: &SolidBox| {
+            let half = 0.5 * (b.max() - b.min());
+            (0.5 * (b.min() + b.max()).as_dvec3(), half.min_element().max(2.0) as f64)
+        };
         for i in 0..k {
-            let boxes_i = atlas.part_boxes(part_indices[i]);
+            let boxes_i = largest(part_indices[i]);
             for j in (i + 1)..k {
-                let boxes_j = atlas.part_boxes(part_indices[j]);
+                let boxes_j = largest(part_indices[j]);
                 for bi in boxes_i {
-                    let ci = DVec3::new(
-                        0.5 * (bi.min[0] + bi.max[0]) as f64,
-                        0.5 * (bi.min[1] + bi.max[1]) as f64,
-                        0.5 * (bi.min[2] + bi.max[2]) as f64,
-                    );
-                    let ri = (0.5 * (bi.max[0] - bi.min[0]))
-                        .min(0.5 * (bi.max[1] - bi.min[1]))
-                        .min(0.5 * (bi.max[2] - bi.min[2]))
-                        .max(2.0) as f64;
+                    let (ci, ri) = probe(bi);
                     for bj in boxes_j {
-                        let cj = DVec3::new(
-                            0.5 * (bj.min[0] + bj.max[0]) as f64,
-                            0.5 * (bj.min[1] + bj.max[1]) as f64,
-                            0.5 * (bj.min[2] + bj.max[2]) as f64,
-                        );
-                        let rj = (0.5 * (bj.max[0] - bj.min[0]))
-                            .min(0.5 * (bj.max[1] - bj.min[1]))
-                            .min(0.5 * (bj.max[2] - bj.min[2]))
-                            .max(2.0) as f64;
+                        let (cj, rj) = probe(bj);
                         let pa = ci - centers[i];
                         let pb = cj - centers[j];
                         lam_clearances.push(LamClearancePair {

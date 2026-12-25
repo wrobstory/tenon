@@ -222,7 +222,11 @@ fn main() -> Result<()> {
             let cfg = BuildConfig {
                 skip_non_structural: !include_all,
                 canonical_ids_only: !include_all,
-                ..Default::default()
+                ..if include_all {
+                    BuildConfig { min_extent: 0.0, max_extent: f32::INFINITY, ..Default::default() }
+                } else {
+                    BuildConfig::default()
+                }
             };
             let tb = Instant::now();
             let stats = build_atlas(&lib, reb.as_ref(), &out, &cfg)?;
@@ -252,12 +256,16 @@ fn main() -> Result<()> {
                 sym_parts,
                 sym_all3
             );
+            println!(
+                "  Lookup only:    {} (renamed parts and subparts, not searched)",
+                a.parts().iter().filter(|p| p.is_lookup_only()).count()
+            );
             println!("  Has colors:     {}", a.has_colors());
             println!("  Coarse points:  {} (16B each)", a.coarse_points().len());
             println!("  Fine points:    {} (16B each)", a.fine_points().len());
             println!("  Outline views:  {}", a.outline_views().len());
             println!("  Connectors:     {}", a.connectors().len());
-            println!("  Collision boxes:{}", a.collision_boxes().len());
+            println!("  Solid boxes:    {}", a.collision_boxes().len());
         }
 
         Command::SearchSurface {
@@ -367,6 +375,9 @@ fn main() -> Result<()> {
                     report.mated_connectors,
                     report.open_connectors
                 );
+                if !report.missing_parts.is_empty() {
+                    println!("  NOT CHECKED (not in atlas): {}", report.missing_parts.join(", "));
+                }
                 for c in report.collisions.iter().take(20) {
                     println!(
                         "  OVERLAP {:.2} LDU: #{} {} <-> #{} {}",

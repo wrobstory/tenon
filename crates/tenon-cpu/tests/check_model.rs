@@ -1,0 +1,76 @@
+//! `check_model` on a tiny library written by the test itself: a square tube, a bar that fits it, and
+//! the tube's old part number.
+
+use std::fs;
+use tenon_atlas::builder::{BuildConfig, build_atlas};
+use tenon_atlas::Atlas;
+use tenon_core::{SurfaceQuery, filter_candidates};
+use tenon_cpu::verify::check_model;
+use tenon_ldraw::{LDrawLibrary, PlacedPart};
+
+/// Four side walls of a square prism with half width `r` and height 40, along Y.
+fn walls(r: f32) -> String {
+    let c = [(-r, -r), (r, -r), (r, r), (-r, r)];
+    (0..4)
+        .map(|i| {
+            let ((ax, az), (bx, bz)) = (c[i], c[(i + 1) % 4]);
+            format!("4 16 {ax} 0 {az} {bx} 0 {bz} {bx} 40 {bz} {ax} 40 {az}\n")
+        })
+        .collect()
+}
+
+/// Flat frame between two squares at height `y`.
+fn frame(ro: f32, ri: f32, y: f32) -> String {
+    let c = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+    (0..4)
+        .map(|i| {
+            let ((ax, az), (bx, bz)) = (c[i], c[(i + 1) % 4]);
+            format!(
+                "4 16 {} {y} {} {} {y} {} {} {y} {} {} {y} {}\n",
+                ax * ro, az * ro, bx * ro, bz * ro, bx * ri, bz * ri, ax * ri, az * ri
+            )
+        })
+        .collect()
+}
+
+fn at(id: &str, x: f32) -> PlacedPart {
+    PlacedPart {
+        part_id: id.into(),
+        color: 0,
+        rot: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        pos: [x, 0.0, 0.0],
+    }
+}
+
+#[test]
+fn test_overlaps_renamed_parts_and_missing_parts() {
+    let dir = std::env::temp_dir().join(format!("tenon-check-{}", std::process::id()));
+    fs::create_dir_all(dir.join("parts")).unwrap();
+    let write = |id: &str, text: String| fs::write(dir.join(format!("parts/{id}.dat")), text).unwrap();
+    let ends = |ro, ri| frame(ro, ri, 0.0) + &frame(ro, ri, 40.0);
+    write("9000", format!("0 Tube\n{}{}{}", walls(12.0), walls(8.0), ends(12.0, 8.0)));
+    write("9001", format!("0 Bar\n{}{}", walls(8.0), ends(8.0, 0.0)));
+    write("9002", "0 ~Moved to 9000\n1 16 0 0 0 1 0 0 0 1 0 0 0 1 9000.dat\n".into());
+    let path = dir.join("test.atlas");
+    build_atlas(&LDrawLibrary::open(&[&dir]).unwrap(), None, &path, &BuildConfig::default()).unwrap();
+    let atlas = Atlas::open(&path).unwrap();
+
+    // The bar fills the tube's hole exactly: touching, not overlapping
+    assert_eq!(check_model(&atlas, &[at("9000", 0.0), at("9001", 0.0)], 0.35).collision_count, 0);
+    // Pushed 3 LDU into the wall, under the tube's old number as well
+    for tube in ["9000", "9002"] {
+        let r = check_model(&atlas, &[at(tube, 0.0), at("9001", 3.0)], 0.35);
+        assert_eq!((r.collision_count, r.missing_from_atlas), (1, 0));
+        let d = r.collisions[0].min_overlap_ldu;
+        assert!((1.5..=3.0).contains(&d), "{d}");
+    }
+    // Parts that cannot be checked are named
+    let r = check_model(&atlas, &[at("9000", 0.0), at("777", 0.0), at("777", 9.0)], 0.35);
+    assert_eq!((r.parts_checked, r.missing_from_atlas), (1, 2));
+    assert_eq!(r.missing_parts, ["777"]);
+    // Searches see each part once
+    let q = SurfaceQuery { min_extent: 0.0, min_coarse_good: 0.0, ..Default::default() };
+    let ids: Vec<&str> = filter_candidates(&atlas, &q).iter().map(|&i| atlas.part_id(i as usize)).collect();
+    assert_eq!(ids, ["9000", "9001"]);
+    fs::remove_dir_all(&dir).unwrap();
+}

@@ -121,7 +121,7 @@ pub fn search_outline(atlas: &Atlas, query: &OutlineQuery) -> OutlineReport {
     let mut candidate_views = 0usize;
 
     for (pidx, p) in parts.iter().enumerate() {
-        if !atlas.part_matches_colors(pidx, &query.colors) {
+        if p.is_lookup_only() || !atlas.part_matches_colors(pidx, &query.colors) {
             continue;
         }
         let base = p.outline_idx as usize;

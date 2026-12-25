@@ -1,4 +1,4 @@
-//! Zero-copy memory-mapped binary part atlas (`parts.atlas` v2).
+//! Zero-copy memory-mapped binary part atlas (`parts.atlas` v3).
 //!
 //! Compiles an LDraw library (+ optional Rebrickable color availability) once into a single
 //! 64-byte-aligned binary file published atomically via temp-file rename (safe against live
@@ -7,9 +7,10 @@
 //! - Uniform per-sample area weights derived from `PartRecord.total_area` (exact integer-count scoring)
 //! - Scale-aware normal+position 3-axis mirror-symmetry flags, bounding boxes, & axis normal-area weights
 //! - Precomputed 3-view 64x64 bit-packed silhouette masks, centroids, & DC-normalized Fourier descriptors
-//! - Precomputed clean-room LDraw primitive connectors & stud-excluded collision boxes
+//! - Precomputed clean-room LDraw primitive connectors & boxes cut from each part's solid volume (holes and hollows stay empty)
 
 pub mod builder;
+mod solid;
 
 use anyhow::{Context, Result, bail};
 use bytemuck::{Pod, Zeroable, cast_slice};
@@ -21,7 +22,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const ATLAS_MAGIC: [u8; 4] = *b"TNAT";
-pub const ATLAS_VERSION: u32 = 2;
+pub const ATLAS_VERSION: u32 = 3;
 pub const COARSE_POINTS_PER_PART: usize = 64;
 /// 256 is too few: on large parts the score is then off by up to 25%, and because the search keeps the
 /// best of thousands, lucky samples rise to the top.
@@ -33,6 +34,9 @@ pub const OUTLINE_VIEWS_PER_PART: usize = 3;
 pub const FLAG_HAS_COLORS: u32 = 1 << 0;
 /// Header flag: little-endian encoding (current standard format).
 pub const FLAG_LITTLE_ENDIAN: u32 = 1 << 1;
+
+/// `PartRecord::sym_flags` bit: renamed part or subpart. Found by its name, left out of searches.
+pub const PART_LOOKUP_ONLY: u32 = 1 << 4;
 
 static NEXT_ATLAS_UID: AtomicU64 = AtomicU64::new(1);
 
@@ -153,7 +157,7 @@ pub struct PartRecord {
     pub color_ovf_off: u32,
     pub color_ovf_len: u32,
     /// Bits 0..2: mirror-symmetric across local X, Y, Z center planes (scale-aware + normal-checked).
-    /// Bit 3: BFC-certified part.
+    /// Bit 3: BFC-certified part. Bit 4: [`PART_LOOKUP_ONLY`].
     pub sym_flags: u32,
 }
 
@@ -163,6 +167,11 @@ impl PartRecord {
     #[inline]
     pub fn is_symmetric_axis(&self, axis: usize) -> bool {
         (self.sym_flags & (1u32 << axis)) != 0
+    }
+
+    #[inline]
+    pub fn is_lookup_only(&self) -> bool {
+        (self.sym_flags & PART_LOOKUP_ONLY) != 0
     }
 
     #[inline]
@@ -247,17 +256,37 @@ pub struct ConnectorRecord {
 
 const _: () = assert!(std::mem::size_of::<ConnectorRecord>() == 32);
 
-/// Pre-baked tight local sub-AABB for fast collision midphase (32 bytes).
+/// Axis-aligned box inside a part's plastic, in part coordinates, rounded inwards (12 bytes).
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
-pub struct LocalAabb {
-    pub min: [f32; 3],
-    pub _pad0: f32,
-    pub max: [f32; 3],
-    pub _pad1: f32,
+pub struct SolidBox {
+    min: [i16; 3],
+    max: [i16; 3],
 }
 
-const _: () = assert!(std::mem::size_of::<LocalAabb>() == 32);
+const _: () = assert!(std::mem::size_of::<SolidBox>() == 12);
+
+impl SolidBox {
+    /// Steps per LDU; reaches +-1023 LDU.
+    const STEPS: f32 = 32.0;
+
+    pub fn new(min: Vec3, max: Vec3) -> Self {
+        Self {
+            min: (min * Self::STEPS).ceil().to_array().map(|v| v as i16),
+            max: (max * Self::STEPS).floor().to_array().map(|v| v as i16),
+        }
+    }
+
+    #[inline]
+    pub fn min(&self) -> Vec3 {
+        Vec3::from_array(self.min.map(f32::from)) / Self::STEPS
+    }
+
+    #[inline]
+    pub fn max(&self) -> Vec3 {
+        Vec3::from_array(self.max.map(f32::from)) / Self::STEPS
+    }
+}
 
 /// Memory-mapped read-only view of a compiled `parts.atlas` file.
 pub struct Atlas {
@@ -302,7 +331,7 @@ impl Atlas {
         validate_slice::<SkinPoint>(&mmap, header.fine_off, header.fine_len)?;
         validate_slice::<OutlineView>(&mmap, header.outlines_off, header.outlines_len)?;
         validate_slice::<ConnectorRecord>(&mmap, header.conns_off, header.conns_len)?;
-        validate_slice::<LocalAabb>(&mmap, header.boxes_off, header.boxes_len)?;
+        validate_slice::<SolidBox>(&mmap, header.boxes_off, header.boxes_len)?;
         validate_slice::<u16>(&mmap, header.color_ovf_off, header.color_ovf_len)?;
 
         let mut atlas = Self {
@@ -427,7 +456,7 @@ impl Atlas {
     }
 
     #[inline]
-    pub fn collision_boxes(&self) -> &[LocalAabb] {
+    pub fn collision_boxes(&self) -> &[SolidBox] {
         slice_at(&self.mmap, self.header.boxes_off, self.header.boxes_len)
     }
 
@@ -488,7 +517,7 @@ impl Atlas {
     }
 
     #[inline]
-    pub fn part_boxes(&self, idx: usize) -> &[LocalAabb] {
+    pub fn part_boxes(&self, idx: usize) -> &[SolidBox] {
         let p = &self.parts()[idx];
         &self.collision_boxes()[p.box_off as usize..(p.box_off + p.box_len) as usize]
     }
