@@ -126,6 +126,10 @@ with Engine("parts.atlas", backend="auto", threads=4) as eng:
         # Only places on the stud grid of a brick that is already there
         hits = surf.search(grid={"rot": brick_rot, "origin": brick_pos}, desc="panel|slope|wedge")
 
+        # Your own list of poses, such as every place a hinge allows: how far is each off the surface?
+        fit = surf.score_poses([{"part_id": "73642", "rot": r, "pos": p} for r, p in poses], reach=30.0)
+        best = np.argmin(fit["rms"])  # also mean, max, near, score, good, out; one entry per pose
+
     # 2. 2D silhouette search
     outlines = eng.search_outline([[0, 0], [100, 0], [100, 40], [20, 40]], top=10)
 
@@ -173,6 +177,8 @@ TenonPreparedSurface* tenon_prepare_surface(
 void  tenon_surface_free(TenonPreparedSurface* surf);
 
 char* tenon_search_prepared_surface_json(
+    const TenonEngine* handle, const TenonPreparedSurface* surf, const char* query_json);
+char* tenon_score_poses_json(
     const TenonEngine* handle, const TenonPreparedSurface* surf, const char* query_json);
 char* tenon_search_surface_json(
     const TenonEngine* handle,

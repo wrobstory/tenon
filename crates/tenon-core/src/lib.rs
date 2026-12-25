@@ -817,6 +817,91 @@ pub fn score_points_full(
     (good - out_penalty * out, good, out)
 }
 
+/// Placed parts to compare with a surface, each on its own.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct PoseQuery {
+    pub poses: Vec<PlacedPart>,
+    /// Points of a part farther than this from the surface do not count for `rms`, `mean` and `max`, in LDU.
+    pub reach: f32,
+    /// As in [`SurfaceQuery`], for `score`, `good` and `out`.
+    pub tol: f32,
+    pub off: f32,
+    pub out_penalty: f32,
+}
+
+impl Default for PoseQuery {
+    fn default() -> Self {
+        let SurfaceQuery { tol, off, out_penalty, .. } = SurfaceQuery::default();
+        Self { poses: Vec::new(), reach: 30.0, tol, off, out_penalty }
+    }
+}
+
+/// One entry per pose in every list but the last. Heights are in LDU along the surface's normals.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PoseScores {
+    /// As in [`SurfaceMatch`].
+    pub score: Vec<f32>,
+    pub good: Vec<f32>,
+    pub out: Vec<f32>,
+    /// Heights of the part's skin above the surface; all three are `reach` if none of it is near.
+    pub rms: Vec<f32>,
+    pub mean: Vec<f32>,
+    pub max: Vec<f32>,
+    /// How much of the part's skin is within `reach` of the surface, 0 to 1.
+    pub near: Vec<f32>,
+    /// Names of the parts that have no skin in the atlas, each once.
+    pub missing_parts: Vec<String>,
+}
+
+/// How well each placed part lies on the surface where it is, without moving it.
+pub fn score_poses(atlas: &Atlas, grid: &SurfaceGrid, query: &PoseQuery) -> PoseScores {
+    let reach2 = query.reach * query.reach;
+    let rows: Vec<[f32; 7]> = query
+        .poses
+        .par_iter()
+        .map(|p| {
+            let (rot, pos) = (row_major_to_mat3(p.rot), Vec3::from_array(p.pos));
+            let idx = atlas.part_index(&p.part_id);
+            let skin = idx.map_or(&[][..], |i| atlas.part_fine(i));
+            let area = idx.map_or(0.0, |i| atlas.parts()[i].fine_point_area());
+            let (score, good, out) =
+                score_points_full(grid, skin, area, rot, pos, query.tol, query.off, query.out_penalty);
+            let (mut n, mut sum, mut sum2, mut max) = (0u32, 0.0f32, 0.0f32, f32::NEG_INFINITY);
+            for q in skin {
+                let (h, m2, _) = grid.sd(rot * Vec3::from_array(q.pos) + pos);
+                if h * h + m2 < reach2 {
+                    n += 1;
+                    sum += h;
+                    sum2 += h * h;
+                    max = max.max(h);
+                }
+            }
+            if n == 0 {
+                return [score, good, out, query.reach, query.reach, query.reach, 0.0];
+            }
+            let k = n as f32;
+            [score, good, out, (sum2 / k).sqrt(), sum / k, max, k / skin.len() as f32]
+        })
+        .collect();
+    let list = |k: usize| rows.iter().map(|r| r[k]).collect();
+    let has_skin = |id: &str| atlas.part_index(id).is_some_and(|i| !atlas.part_fine(i).is_empty());
+    let mut missing_parts: Vec<String> =
+        query.poses.iter().filter(|p| !has_skin(&p.part_id)).map(|p| p.part_id.clone()).collect();
+    missing_parts.sort_unstable();
+    missing_parts.dedup();
+    PoseScores {
+        score: list(0),
+        good: list(1),
+        out: list(2),
+        rms: list(3),
+        mean: list(4),
+        max: list(5),
+        near: list(6),
+        missing_parts,
+    }
+}
+
 fn edt_1d_scratch(
     src_d: &[f32],
     src_i: &[u32],

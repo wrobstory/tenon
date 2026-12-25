@@ -99,6 +99,8 @@ def _load_lib() -> ctypes.CDLL:
     lib.tenon_check_parts_json.argtypes = [c_void_p, c_char_p, ctypes.c_float]
     lib.tenon_check_parts_json.restype = c_void_p
 
+    lib.tenon_score_poses_json.argtypes = [c_void_p, c_void_p, c_char_p]
+    lib.tenon_score_poses_json.restype = c_void_p
     lib.tenon_overlap_depths_json.argtypes = [c_void_p, c_char_p, ctypes.c_float]
     lib.tenon_overlap_depths_json.restype = c_void_p
 
@@ -162,6 +164,23 @@ class PreparedSurface:
                 self._engine._handle,
                 self._handle,
                 _dumps(payload),
+            )
+            return self._engine._take_json(ptr)
+
+    def score_poses(self, poses: Sequence[dict], **query_overrides) -> dict:
+        """How well placed parts lie on the surface where they are, each on its own; nothing is moved.
+
+        Returns lists with one entry per part: `rms`, `mean` and `max` height of its skin above the
+        surface (LDU, of the points within `reach`), `near` (the share of its skin that is), and
+        `score`, `good` and `out` as in `search`. Thousands of poses per call.
+        """
+        with self._engine._lock:
+            if not self._handle or not self._engine._handle:
+                raise RuntimeError("PreparedSurface or Engine has been closed")
+            ptr = self._engine._lib.tenon_score_poses_json(
+                self._engine._handle,
+                self._handle,
+                _dumps({"poses": list(poses), **query_overrides}),
             )
             return self._engine._take_json(ptr)
 

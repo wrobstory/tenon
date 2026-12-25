@@ -9,7 +9,7 @@
 
 use anyhow::{Result, bail};
 use tenon_atlas::Atlas;
-use tenon_core::{ComputeBackend, PreparedSurface, SurfaceQuery, mirror_parts};
+use tenon_core::{ComputeBackend, PoseQuery, PreparedSurface, SurfaceQuery, mirror_parts, score_poses};
 use tenon_cpu::CpuBackend;
 use tenon_cpu::outline::{OutlineQuery, search_outline};
 use tenon_cpu::verify::{check_model, overlap_depths};
@@ -296,6 +296,33 @@ pub unsafe extern "C" fn tenon_search_prepared_surface_json(
         }
     }));
     res.unwrap_or_else(|_| err_to_cstr("panic inside tenon_search_prepared_surface_json"))
+}
+
+/// How well placed parts lie on the surface where they are, each on its own:
+/// `{"poses": [part, ...]}` -> one entry per part in `score`, `good`, `out`, `rms`, `mean`, `max`, `near`.
+///
+/// # Safety
+/// All pointers must be valid; the surface must come from this engine.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tenon_score_poses_json(
+    handle: *const TenonEngine,
+    surf: *const TenonPreparedSurface,
+    query_json: *const c_char,
+) -> *mut c_char {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || surf.is_null() {
+            return err_to_cstr("null engine or surface handle");
+        }
+        let (eng, s) = unsafe { (&*handle, &*surf) };
+        let Some(text) = (unsafe { cstr_to_str(query_json) }) else {
+            return err_to_cstr("invalid query json");
+        };
+        match serde_json::from_str::<PoseQuery>(text) {
+            Ok(q) => json_to_cstr(&eng.pool.install(|| score_poses(&eng.atlas, s.inner.grid(), &q))),
+            Err(e) => err_to_cstr(format!("pose query parse error: {e}")),
+        }
+    }));
+    res.unwrap_or_else(|_| err_to_cstr("panic inside tenon_score_poses_json"))
 }
 
 /// Convenience one-shot 3D surface search with zero-copy float32 arrays.

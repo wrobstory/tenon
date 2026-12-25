@@ -6,7 +6,7 @@ use std::fs;
 use tenon_atlas::builder::{BuildConfig, build_atlas};
 use tenon_atlas::Atlas;
 use tenon_core::{Anchor, ComputeBackend, StudGrid, SurfaceMatch, SurfaceQuery, filter_candidates, mirror_parts};
-use tenon_core::{mat3_to_row_major, row_major_to_mat3};
+use tenon_core::{PoseQuery, mat3_to_row_major, row_major_to_mat3, score_poses};
 use tenon_cpu::CpuBackend;
 use tenon_cpu::verify::{check_model, overlap_depths};
 use tenon_ldraw::{LDrawLibrary, PlacedPart};
@@ -332,4 +332,34 @@ fn test_bars_balls_hinges_and_connected_groups() {
         assert_eq!((r.joints.len(), r.groups), (joined as usize, groups), "{a} {b} {pos:?}");
     }
     fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn test_score_poses() {
+    let dir = std::env::temp_dir().join(format!("tenon-poses-{}", std::process::id()));
+    fs::create_dir_all(dir.join("parts")).unwrap();
+    // A sheet of 60 x 60, 1 LDU thick, its top at y = 0
+    let text = format!("0 Sheet\n{}{}", frame(30.0, 0.0, 0.0), frame(30.0, 0.0, 1.0));
+    fs::write(dir.join("parts/9000.dat"), text).unwrap();
+    let path = dir.join("test.atlas");
+    build_atlas(&LDrawLibrary::open(&[&dir]).unwrap(), None, &path, &BuildConfig::default()).unwrap();
+    let atlas = Atlas::open(&path).unwrap();
+
+    // Surface: a flat square around it, facing up
+    let points: Vec<[f32; 3]> =
+        (0..1681).map(|i| [(i % 41) as f32 * 3.0 - 60.0, 0.0, (i / 41) as f32 * 3.0 - 60.0]).collect();
+    let surface =
+        CpuBackend::new().prepare_surface(&points, &vec![[0.0, -1.0, 0.0]; 1681], 4.0, 48.0).unwrap();
+    let up = |y: f32| PlacedPart { pos: [0.0, -y, 0.0], ..at("9000", 0.0) };
+    let poses = vec![up(0.0), up(10.0), up(-10.0), up(200.0), at("777", 0.0)];
+    let s = score_poses(&atlas, surface.grid(), &PoseQuery { poses, ..Default::default() });
+    let close = |list: &[f32], want: [f32; 5]| {
+        assert!(list.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.6), "{list:?}, not {want:?}");
+    };
+    close(&s.mean, [-0.5, 9.5, -10.5, 30.0, 30.0]);
+    close(&s.rms, [0.5, 9.5, 10.5, 30.0, 30.0]);
+    close(&s.max, [0.0, 10.0, -10.0, 30.0, 30.0]);
+    close(&s.near, [1.0, 1.0, 1.0, 0.0, 0.0]);
+    assert!(s.good[0] > 3000.0 && s.out[0] == 0.0 && s.good[1] == 0.0 && s.out[1] > 3000.0);
+    assert_eq!(s.missing_parts, ["777"]);
 }
